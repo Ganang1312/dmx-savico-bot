@@ -1312,6 +1312,7 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                 "size": "xxs",
                 "color": "#B45309",
                 "weight": "bold",
+                "wrap": True,
                 "margin": "xs"
             })
             for i in range(0, len(pending_list), 2):
@@ -1322,9 +1323,6 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                     assignee = a.get('assignee', '')
                     first_name, sub_code, initial = _parse_assignee_components(assignee)
                     palette = _get_avatar_style(first_name)
-                    disp_label = f"{first_name}-{sub_code}" if sub_code else first_name
-                    disp_label = _short_assignee_display(disp_label, max_len=14)
-
                     cell = {
                         "type": "box",
                         "layout": "horizontal",
@@ -1368,13 +1366,29 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                                 ]
                             },
                             {
-                                "type": "text",
-                                "text": disp_label,
-                                "size": "xxs",
-                                "weight": "bold",
-                                "color": "#0F172A",
+                                "type": "box",
+                                "layout": "vertical",
                                 "flex": 1,
-                                "wrap": False
+                                "spacing": "none",
+                                "contents": [
+                                    {
+                                        "type": "text",
+                                        "text": first_name,
+                                        "size": "xs",
+                                        "weight": "bold",
+                                        "color": "#0F172A",
+                                        "wrap": False
+                                    },
+                                    *(
+                                        [{
+                                            "type": "text",
+                                            "text": sub_code,
+                                            "size": "xxs",
+                                            "color": "#64748B",
+                                            "wrap": False
+                                        }] if sub_code else []
+                                    )
+                                ]
                             },
                             {
                                 "type": "box",

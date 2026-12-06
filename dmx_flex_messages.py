@@ -482,9 +482,14 @@ def make_table_header(cols, weights, aligns=None, bg_color="#0284c7"):
     return {
         "type": "box",
         "layout": "horizontal",
-        "margin": "md",
+        "alignItems": "center",
+        "spacing": "xs",
+        "margin": "sm",
         "backgroundColor": bg_color,
-        "paddingAll": "xs",
+        "paddingStart": "6px",
+        "paddingEnd": "6px",
+        "paddingTop": "5px",
+        "paddingBottom": "5px",
         "cornerRadius": "sm",
         "contents": contents
     }
@@ -524,12 +529,18 @@ def make_table_row(vals, weights, aligns=None, colors=None, bold=False, bg_color
         "type": "box",
         "layout": "horizontal",
         "alignItems": "center",
+        "spacing": "xs",
         "margin": "xs",
+        "paddingStart": "6px",
+        "paddingEnd": "6px",
+        "paddingTop": "3px",
+        "paddingBottom": "3px",
         "contents": contents
     }
     if bg_color:
         box_dict["backgroundColor"] = bg_color
-        box_dict["paddingAll"] = "xs"
+        box_dict["paddingTop"] = "5px"
+        box_dict["paddingBottom"] = "5px"
         box_dict["cornerRadius"] = "sm"
     return box_dict
 
@@ -976,20 +987,21 @@ def build_luyke_flex():
         }
     ]
     
-    # BẢNG 1: CHI TIẾT DOANH THU LŨY KẾ (Gọn 4 cột, bỏ Target & %HT do không có dữ liệu chi tiết ngành)
+    # BẢNG 1: CHI TIẾT DOANH THU LŨY KẾ (Gọn 4 cột cân đối, căn lề thẳng hàng)
     table_card_contents = [
         {"type": "text", "text": "📊 CHI TIẾT DOANH THU LŨY KẾ", "size": "xxs", "color": "#0284c7", "weight": "bold", "margin": "xs"}
     ]
-    headers1 = ["STT", "Ngành hàng", "SL", "DTQĐ"]
-    weights1 = [1, 5, 2, 3]
-    aligns1 = ["start", "start", "center", "end"]
+    headers1 = ["#", "Ngành hàng", "SL", "DTQĐ"]
+    weights1 = [1, 6, 2, 2]
+    aligns1 = ["center", "start", "center", "center"]
+    wraps1 = [False, True, False, False]
     table_card_contents.append(make_table_header(headers1, weights1, aligns1, bg_color="#0284c7"))
-    table_card_contents.append({"type": "separator", "color": "#cbd5e1", "margin": "xs"})
     
     for idx, b in enumerate(parsed_bi[:6]):
         vals = [idx+1, b['name'], fmt_num(b["sl"]), fmt_num(b["dt"])]
-        colors = ["#64748b", "#0f172a", "#0f172a", "#0284c7"]
-        table_card_contents.append(make_table_row(vals, weights1, aligns1, colors))
+        colors = ["#64748b", "#0f172a", "#334155", "#0284c7"]
+        row_bg = "#f8fafc" if idx % 2 == 1 else None
+        table_card_contents.append(make_table_row(vals, weights1, aligns1, colors, bg_color=row_bg, wraps=wraps1))
     
     tot_sl = sum(x["sl"] for x in parsed_bi)
     tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(tDT)]
@@ -1013,9 +1025,10 @@ def build_luyke_flex():
     growth_card_contents = [
         {"type": "text", "text": "📈 TỶ TRỌNG & TĂNG TRƯỞNG CÙNG KỲ", "size": "xxs", "color": "#0f766e", "weight": "bold", "margin": "xs"}
     ]
-    headers2 = ["STT", "Ngành hàng", "Tỷ trọng", "vs Cùng kỳ"]
-    weights2 = [1, 3, 2, 5]
-    aligns2 = ["start", "start", "center", "end"]
+    headers2 = ["#", "Ngành hàng", "Tỷ trọng", "vs Cùng kỳ"]
+    weights2 = [1, 5, 2, 5]
+    aligns2 = ["center", "start", "center", "end"]
+    wraps2 = [False, True, False, False]
 
     top_growth = sorted([x for x in parsed_bi if x.get("diff_ck", 0.0) > 0], key=lambda x: x.get("diff_ck", 0.0), reverse=True)[:6]
     top_decline = sorted([x for x in parsed_bi if x.get("diff_ck", 0.0) < 0], key=lambda x: x.get("diff_ck", 0.0))[:6]
@@ -1026,9 +1039,12 @@ def build_luyke_flex():
             "type": "box",
             "layout": "horizontal",
             "backgroundColor": "#f0fdf4",
-            "paddingAll": "xs",
+            "paddingStart": "6px",
+            "paddingEnd": "6px",
+            "paddingTop": "4px",
+            "paddingBottom": "4px",
             "cornerRadius": "xs",
-            "margin": "xs",
+            "margin": "sm",
             "contents": [
                 {"type": "text", "text": f"🚀 TOP TĂNG TRƯỞNG DẪN ĐẦU ({len(top_growth)})", "size": "xxs", "color": "#15803d", "weight": "bold"}
             ]
@@ -1045,19 +1061,23 @@ def build_luyke_flex():
             growth_text = f"▲ {pct_sign_str}{pct_ck:.1f}% ({sign_str}{diff_fmt} Tr)"
             row2_vals = [idx + 1, b['name'], f"{ty_trong:.0f}%", growth_text]
             row2_colors = ["#64748b", "#0f172a", "#0284c7", "#16a34a"]
-            growth_card_contents.append(make_table_row(row2_vals, weights2, aligns2, row2_colors))
+            row_bg = "#f8fafc" if idx % 2 == 1 else None
+            growth_card_contents.append(make_table_row(row2_vals, weights2, aligns2, row2_colors, bg_color=row_bg, wraps=wraps2))
 
     # Section 2: Top Giảm So Với Cùng Kỳ (Tối đa 6 ngành)
     if top_decline:
         if top_growth:
-            growth_card_contents.append({"type": "separator", "color": "#fecaca", "margin": "sm"})
+            growth_card_contents.append({"type": "separator", "color": "#e2e8f0", "margin": "md"})
         growth_card_contents.append({
             "type": "box",
             "layout": "horizontal",
             "backgroundColor": "#fef2f2",
-            "paddingAll": "xs",
+            "paddingStart": "6px",
+            "paddingEnd": "6px",
+            "paddingTop": "4px",
+            "paddingBottom": "4px",
             "cornerRadius": "xs",
-            "margin": "xs",
+            "margin": "sm",
             "contents": [
                 {"type": "text", "text": f"🔻 TOP GIẢM SO VỚI CÙNG KỲ ({len(top_decline)})", "size": "xxs", "color": "#b91c1c", "weight": "bold"}
             ]
@@ -1072,22 +1092,27 @@ def build_luyke_flex():
             growth_text = f"▼ {pct_ck:.1f}% (-{diff_fmt} Tr)"
             row2_vals = [idx + 1, b['name'], f"{ty_trong:.0f}%", growth_text]
             row2_colors = ["#64748b", "#0f172a", "#0284c7", "#dc2626"]
-            growth_card_contents.append(make_table_row(row2_vals, weights2, aligns2, row2_colors))
+            row_bg = "#f8fafc" if idx % 2 == 1 else None
+            growth_card_contents.append(make_table_row(row2_vals, weights2, aligns2, row2_colors, bg_color=row_bg, wraps=wraps2))
 
     # Section 3: Trường hợp đầu tháng hoặc chưa có chênh lệch cùng kỳ (cả 2 top đều trống)
     # Hiển thị Top ngành hàng theo tỷ trọng doanh thu để luôn có dữ liệu đầy đủ, không bị bảng trống
     if not top_growth and not top_decline:
         top_by_share = sorted(parsed_bi, key=lambda x: x["dt"], reverse=True)[:6]
-        headers_share = ["STT", "Ngành hàng", "Tỷ trọng", "Doanh thu (QĐ)"]
-        weights_share = [1, 4, 2, 4]
-        aligns_share = ["start", "start", "center", "end"]
+        headers_share = ["#", "Ngành hàng", "Tỷ trọng", "DTQĐ"]
+        weights_share = [1, 5, 2, 4]
+        aligns_share = ["center", "start", "center", "end"]
+        wraps_share = [False, True, False, False]
         growth_card_contents.append({
             "type": "box",
             "layout": "horizontal",
             "backgroundColor": "#f0fdf4",
-            "paddingAll": "xs",
+            "paddingStart": "6px",
+            "paddingEnd": "6px",
+            "paddingTop": "4px",
+            "paddingBottom": "4px",
             "cornerRadius": "xs",
-            "margin": "xs",
+            "margin": "sm",
             "contents": [
                 {"type": "text", "text": f"📊 TOP TỶ TRỌNG DOANH THU ({len(top_by_share)})", "size": "xxs", "color": "#15803d", "weight": "bold"}
             ]
@@ -1098,7 +1123,8 @@ def build_luyke_flex():
             dt_str = f"{fmt_num(b['dt'])} Tr"
             row2_vals = [idx + 1, b['name'], f"{ty_trong:.0f}%", dt_str]
             row2_colors = ["#64748b", "#0f172a", "#0284c7", "#0f766e"]
-            growth_card_contents.append(make_table_row(row2_vals, weights_share, aligns_share, row2_colors))
+            row_bg = "#f8fafc" if idx % 2 == 1 else None
+            growth_card_contents.append(make_table_row(row2_vals, weights_share, aligns_share, row2_colors, bg_color=row_bg, wraps=wraps_share))
 
     tDT_CK = tDT_CK_total if tDT_CK_total > 0 else sum(b.get("dt_ck", 0.0) for b in parsed_bi)
     if tDT_CK > 0 and (tDT != tDT_CK):
@@ -1132,7 +1158,7 @@ def build_luyke_flex():
     body_contents.append({
         "type": "box",
         "layout": "vertical",
-        "backgroundColor": "#f0fdfa",
+        "backgroundColor": "#ffffff",
         "borderColor": "#99f6e4",
         "borderWidth": "1px",
         "cornerRadius": "md",
@@ -3141,14 +3167,14 @@ def build_realtime_flex(detail_limit=None):
     # Revenue Table Container Card (Bảng Chi Tiết Doanh Thu Hôm Nay - Chỉ dùng DTQĐ, bỏ cột DT Thực)
     has_bi_target = any(b.get("tg", 0) > 0 for b in parsed_rt_bi)
     if has_bi_target:
-        headers = ["STT", "Ngành hàng", "SL", "DTQĐ", "Target", "%HT"]
-        weights = [1, 5, 1, 2, 2, 2]
-        aligns = ["start", "start", "center", "center", "center", "center"]
+        headers = ["#", "Ngành hàng", "SL", "DTQĐ", "Target", "%HT"]
+        weights = [1, 5, 2, 2, 2, 2]
+        aligns = ["center", "start", "center", "center", "center", "center"]
         wraps_bi = [False, True, False, False, False, False]
     else:
-        headers = ["STT", "Ngành hàng", "SL", "DTQĐ"]
-        weights = [1, 6, 2, 3]
-        aligns = ["start", "start", "center", "end"]
+        headers = ["#", "Ngành hàng", "SL", "DTQĐ"]
+        weights = [1, 6, 2, 2]
+        aligns = ["center", "start", "center", "center"]
         wraps_bi = [False, True, False, False]
 
     tot_sl = sum(x["sl"] for x in parsed_rt_bi)
@@ -3181,7 +3207,7 @@ def build_realtime_flex(detail_limit=None):
             else:
                 vals = [idx+1, f"{b['name']} ({ty_trong_rt:.0f}%)", fmt_num(b["sl"]), fmt_num(b["dt"])]
                 colors = ["#64748b", "#0f172a", "#0f172a", "#ef4444" if b["dt"] < 0 else "#0284c7"]
-            t_contents.append(make_table_row(vals, weights, aligns, colors, wraps=wraps_bi))
+            t_contents.append(make_table_row(vals, weights, aligns, colors, bg_color=("#f8fafc" if idx % 2 == 1 else None), wraps=wraps_bi))
 
         if rest_cats:
             r_sl = sum(x["sl"] for x in rest_cats)
