@@ -3138,28 +3138,27 @@ def build_realtime_flex(detail_limit=None):
                 "contents": nv_card_contents
             })
 
-    # Revenue Table Container Card (Bảng Chi Tiết Doanh Thu Hôm Nay - Có thêm cột DT Thực trước DTQĐ, căn số liệu nằm giữa cột)
+    # Revenue Table Container Card (Bảng Chi Tiết Doanh Thu Hôm Nay - Chỉ dùng DTQĐ, bỏ cột DT Thực)
     has_bi_target = any(b.get("tg", 0) > 0 for b in parsed_rt_bi)
     if has_bi_target:
-        headers = ["STT", "Ngành hàng", "SL", "DT Thực", "DTQĐ", "Target", "%HT"]
-        weights = [1, 4, 1, 2, 2, 2, 2]
-        aligns = ["start", "start", "center", "center", "center", "center", "center"]
-        wraps_bi = [False, True, False, False, False, False, False]
+        headers = ["STT", "Ngành hàng", "SL", "DTQĐ", "Target", "%HT"]
+        weights = [1, 5, 1, 2, 2, 2]
+        aligns = ["start", "start", "center", "center", "center", "center"]
+        wraps_bi = [False, True, False, False, False, False]
     else:
-        headers = ["STT", "Ngành hàng", "SL", "DT Thực", "DTQĐ"]
-        weights = [1, 5, 1, 2, 2]
-        aligns = ["start", "start", "center", "center", "center"]
-        wraps_bi = [False, True, False, False, False]
+        headers = ["STT", "Ngành hàng", "SL", "DTQĐ"]
+        weights = [1, 6, 2, 3]
+        aligns = ["start", "start", "center", "end"]
+        wraps_bi = [False, True, False, False]
 
     tot_sl = sum(x["sl"] for x in parsed_rt_bi)
-    tot_thuc = sum(x.get("dt_thuc", x["dt"]) for x in parsed_rt_bi)
     totalHTCol2 = rt_total / rt_tTarget if rt_tTarget > 0 else 0.0
     if has_bi_target:
-        tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(tot_thuc), fmt_num(rt_total), fmt_num(rt_tTarget), f"{totalHTCol2*100:.0f}%"]
-        tot_colors = ["#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff"]
+        tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(rt_total), fmt_num(rt_tTarget), f"{totalHTCol2*100:.0f}%"]
+        tot_colors = ["#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff"]
     else:
-        tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(tot_thuc), fmt_num(rt_total)]
-        tot_colors = ["#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff"]
+        tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(rt_total)]
+        tot_colors = ["#ffffff", "#ffffff", "#ffffff", "#ffffff"]
 
     def _build_cat_table_box(max_cat_rows=None):
         t_contents = [
@@ -3176,18 +3175,16 @@ def build_realtime_flex(detail_limit=None):
 
         for idx, b in enumerate(shown_cats):
             ty_trong_rt = (b["dt"] / rt_total * 100) if rt_total > 0 else 0.0
-            dt_thuc_item = b.get("dt_thuc", b["dt"])
             if has_bi_target:
-                vals = [idx+1, f"{b['name']} ({ty_trong_rt:.0f}%)", fmt_num(b["sl"]), fmt_num(dt_thuc_item), fmt_num(b["dt"]), fmt_num(b["tg"]), f"{b['ht']*100:.0f}%"]
-                colors = ["#64748b", "#0f172a", "#0f172a", "#0f172a", "#ef4444" if b["dt"] < 0 else "#0284c7", "#0f172a", get_color_class(b["ht"])]
+                vals = [idx+1, f"{b['name']} ({ty_trong_rt:.0f}%)", fmt_num(b["sl"]), fmt_num(b["dt"]), fmt_num(b["tg"]), f"{b['ht']*100:.0f}%"]
+                colors = ["#64748b", "#0f172a", "#0f172a", "#ef4444" if b["dt"] < 0 else "#0284c7", "#0f172a", get_color_class(b["ht"])]
             else:
-                vals = [idx+1, f"{b['name']} ({ty_trong_rt:.0f}%)", fmt_num(b["sl"]), fmt_num(dt_thuc_item), fmt_num(b["dt"])]
-                colors = ["#64748b", "#0f172a", "#0f172a", "#0f172a", "#ef4444" if b["dt"] < 0 else "#0284c7"]
+                vals = [idx+1, f"{b['name']} ({ty_trong_rt:.0f}%)", fmt_num(b["sl"]), fmt_num(b["dt"])]
+                colors = ["#64748b", "#0f172a", "#0f172a", "#ef4444" if b["dt"] < 0 else "#0284c7"]
             t_contents.append(make_table_row(vals, weights, aligns, colors, wraps=wraps_bi))
 
         if rest_cats:
             r_sl = sum(x["sl"] for x in rest_cats)
-            r_thuc = sum(x.get("dt_thuc", x["dt"]) for x in rest_cats)
             r_dt = sum(x["dt"] for x in rest_cats)
             r_tg = sum(x.get("tg", 0) for x in rest_cats)
             r_ht = (r_dt / r_tg) if r_tg > 0 else 0.0
@@ -3195,11 +3192,11 @@ def build_realtime_flex(detail_limit=None):
             r_idx = len(shown_cats) + 1
             r_name = f"Khác ({len(rest_cats)} NH) ({r_share:.0f}%)"
             if has_bi_target:
-                vals = [r_idx, r_name, fmt_num(r_sl), fmt_num(r_thuc), fmt_num(r_dt), fmt_num(r_tg), f"{r_ht*100:.0f}%"]
-                colors = ["#64748b", "#0f172a", "#0f172a", "#0f172a", "#ef4444" if r_dt < 0 else "#0284c7", "#0f172a", get_color_class(r_ht)]
+                vals = [r_idx, r_name, fmt_num(r_sl), fmt_num(r_dt), fmt_num(r_tg), f"{r_ht*100:.0f}%"]
+                colors = ["#64748b", "#0f172a", "#0f172a", "#ef4444" if r_dt < 0 else "#0284c7", "#0f172a", get_color_class(r_ht)]
             else:
-                vals = [r_idx, r_name, fmt_num(r_sl), fmt_num(r_thuc), fmt_num(r_dt)]
-                colors = ["#64748b", "#0f172a", "#0f172a", "#0f172a", "#ef4444" if r_dt < 0 else "#0284c7"]
+                vals = [r_idx, r_name, fmt_num(r_sl), fmt_num(r_dt)]
+                colors = ["#64748b", "#0f172a", "#0f172a", "#ef4444" if r_dt < 0 else "#0284c7"]
             t_contents.append(make_table_row(vals, weights, aligns, colors, wraps=wraps_bi))
 
         t_contents.append(make_table_row(tot_vals, weights, aligns, tot_colors, bold=True, bg_color="#f59e0b", wraps=wraps_bi))
@@ -3453,7 +3450,7 @@ def build_realtime_flex(detail_limit=None):
             nganh_hang = str(get_key_val(row, "Ngành Hàng", "SALEGROUPNAME", "nganh_hang", default="")).strip()
             nganh_hang = re.sub(r"^nnh\s+", "", nganh_hang, flags=re.IGNORECASE).strip()
             sl_detail = parse_number(get_key_val(row, "Số Lượng", "so_luong", default=0))
-            raw_dt_thuc = parse_number(get_key_val(row, "Doanh Thu Thực", "Doanh Thu", "Doanh thu", "doanh_thu_thuc", default=0))
+            raw_dt_thuc = parse_number(get_key_val(row, "Doanh Thu Quy Đổi", "DTQĐ", "DT Quy Đổi", "doanh_thu_quy_doi", "revenue_kfactor", "Doanh Thu", "Doanh thu", "Doanh Thu Thực", "doanh_thu_thuc", default=0))
             dt_thuc = raw_dt_thuc / 1000000.0 if abs(raw_dt_thuc) >= 1000000 else raw_dt_thuc
             
             d_item = {"nganh_hang": nganh_hang, "sl": sl_detail, "dt_thuc": dt_thuc}
@@ -3576,7 +3573,7 @@ def build_realtime_flex(detail_limit=None):
                     "layout": "horizontal",
                     "paddingAll": "xs",
                     "contents": [
-                        {"type": "text", "text": "Chưa có phát sinh chi tiết ngành hàng thực bán", "size": "xxs", "color": "#94a3b8", "align": "center", "flex": 1}
+                        {"type": "text", "text": "Chưa có phát sinh chi tiết ngành hàng", "size": "xxs", "color": "#94a3b8", "align": "center", "flex": 1}
                     ]
                 })
 
@@ -3671,8 +3668,8 @@ def build_realtime_flex(detail_limit=None):
                                 "layout": "horizontal",
                                 "margin": "xs",
                                 "contents": [
-                                    {"type": "text", "text": f"Tổng thực bán: {total_thuc_qty} SP", "size": "xxs", "color": "#64748b", "flex": 1},
-                                    {"type": "text", "text": f"{total_thuc_rev:.1f} Tr thực".replace(".", ","), "size": "xxs", "color": "#0284c7", "weight": "bold", "align": "end", "flex": 1}
+                                    {"type": "text", "text": f"Tổng cộng: {total_thuc_qty} SP", "size": "xxs", "color": "#64748b", "flex": 1},
+                                    {"type": "text", "text": f"{item['dt']:.1f} Tr QĐ".replace(".", ","), "size": "xxs", "color": "#0284c7", "weight": "bold", "align": "end", "flex": 1}
                                 ]
                             }
                         ]
@@ -3747,11 +3744,11 @@ def build_realtime_flex(detail_limit=None):
             if total_chunks > 1:
                 part_title = f" (P.{c_idx+1}/{total_chunks})"
                 hdr_sub = f"🕒 Cập nhật: {now_str} • Top {start_rank} - {end_rank} ({len(chk)}/{len(staff_cards_list)} NV)"
-                banner_txt = f"👑 Chi tiết ngành hàng thực bán (Top {start_rank} - {end_rank} trên {len(staff_cards_list)} NV có số hôm nay):"
+                banner_txt = f"👑 Chi tiết ngành hàng (Top {start_rank} - {end_rank} trên {len(staff_cards_list)} NV có số hôm nay):"
             else:
                 part_title = ""
                 hdr_sub = f"🕒 Cập nhật: {now_str} • {len(staff_cards_list)} Nhân sự có số"
-                banner_txt = f"👑 Chi tiết ngành hàng thực bán của từng nhân viên ({len(staff_cards_list)} nhân sự có số hôm nay):"
+                banner_txt = f"👑 Chi tiết ngành hàng của từng nhân viên ({len(staff_cards_list)} nhân sự có số hôm nay):"
 
             b_contents = [
                 {
@@ -3809,7 +3806,7 @@ def build_help_commands_flex():
         # --- BÁO CÁO DOANH THU & THI ĐUA ---
         {"cmd": "LK1", "desc": "Báo cáo Lũy kế Doanh thu & Ngành hàng thi đua tháng (Flex P.1 & P.2)", "color": "#1e40af"},
         {"cmd": "RT1", "desc": "Báo cáo Realtime 4 Thẻ: Doanh thu Siêu thị, Thi đua & Nhóm ngành gộp (Phụ kiện, Bảo hiểm...)", "color": "#0284c7"},
-        {"cmd": "RTNV", "desc": "Xem chi tiết ngành hàng thực bán của từng nhân viên (kích hoạt từ nút RT1)", "color": "#0284c7"},
+        {"cmd": "RTNV", "desc": "Xem chi tiết doanh thu quy đổi theo ngành hàng của từng nhân viên (kích hoạt từ nút RT1)", "color": "#0284c7"},
         {"cmd": "NV0", "desc": "Bảng Xếp Hạng Doanh Thu NV Pro + Carousel Top 8 NV (#1 - #8)", "color": "#0f766e"},
         {"cmd": "NV1", "desc": "Hiển thị tiếp danh sách Thẻ KPI các Nhân viên còn lại (#9 trở đi)", "color": "#0f766e"},
         {"cmd": "NV <mã>", "desc": "Xem riêng 1 Thẻ KPI Nhân viên (VD: nv 61169 hoặc nv Dương)", "color": "#d97706"},
