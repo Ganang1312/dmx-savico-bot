@@ -28,7 +28,7 @@ from config import (
     get_cached_values, get_cached_records, set_cached_values,
     run_bg_sheet_task, get_liff_url,
     WORKSHEET_BOT_STATE_NAME, get_bot_health_stats, sync_table_to_sheet_bg
-)
+, build_postback_data)
 from schedule_handler import send_daily_schedule
 from flex_handler import (
     TASKS,
@@ -61,7 +61,8 @@ from dmx_flex_messages import (
 from coupon_handler import (
     build_category_menu_flex, build_product_list_flex,
     claim_coupon_for_user, import_coupons_from_text,
-    build_claimed_coupon_flex, clear_all_coupons
+    build_claimed_coupon_flex, clear_all_coupons,
+    resolve_product_name_by_key
 )
 
 # --- CẤU HÌNH ---
@@ -290,6 +291,13 @@ def reply_with_auto_shift(reply_token, primary_messages, group_id=None):
         line_bot_api.reply_message(reply_token, msg_list[:LINE_MAX_MESSAGES])
     except Exception as e:
         print(f"Lỗi gửi reply_message: {e}")
+        try:
+            line_bot_api.reply_message(
+                reply_token,
+                TextSendMessage(text="⚠️ Không thể hiển thị thẻ chi tiết lúc này (dữ liệu quá dài hoặc lỗi kết nối LINE). Vui lòng thử lại hoặc gõ `app` để xem trên Web App.")
+            )
+        except Exception as e2:
+            print(f"Lỗi gửi tin nhắn dự phòng: {e2}")
 
 
 def build_scrape_pending_flex(scrape_type_val, req_time_str=""):
@@ -349,7 +357,7 @@ def build_scrape_pending_flex(scrape_type_val, req_time_str=""):
                     "action": {
                         "type": "postback",
                         "label": f"🔄 Xem báo cáo {label_type}",
-                        "data": f"action=view_scraped_report&type={scrape_type_val}&req={req_time_str[:16]}"
+                        "data": build_postback_data({"action": "view_scraped_report", "type": scrape_type_val, "req": req_time_str[:16]})
                     },
                     "style": "primary",
                     "color": "#16A34A",
@@ -1181,8 +1189,8 @@ def serve_liff_app():
             ${{isDone && t.user_name ? `<div class="task-done-by">✓ ${{t.user_name}}</div>` : ''}}
           </div>
           <button class="btn ${{isDone ? 'btn-muted' : 'btn-primary'}}"
-            onclick="toggleShiftTask('${{t.id}}', '${{isDone ? 'incomplete' : 'complete'}}')">
-            ${{isDone ? '✓ Xong' : 'Hoàn tất'}}
+            ${{isDone ? 'disabled style="opacity:0.75;cursor:default;"' : `onclick="toggleShiftTask('${{t.id}}', 'complete')"`}}>
+            ${{isDone ? '✓ Đã xong' : 'Hoàn tất'}}
           </button>
         `;
         stList.appendChild(div);
@@ -1224,10 +1232,9 @@ def serve_liff_app():
           let chipsHtml = '<div class="grid-2">';
           g.items.forEach(item => {{
             const comp = item.status === 'complete';
-            const nextSt = comp ? 'incomplete' : 'complete';
             const timeLabel = comp && item.completed_at ? ` • ${{item.completed_at}}` : '';
             chipsHtml += `
-              <button class="chip-btn ${{comp ? 'done' : ''}}" onclick="toggleAdhocTask('${{item.task_id}}', '${{nextSt}}')">
+              <button class="chip-btn ${{comp ? 'done' : ''}}" ${{comp ? 'disabled style="cursor:default;"' : `onclick="toggleAdhocTask('${{item.task_id}}', 'complete')"`}}>
                 <span>${{comp ? '✓' : '⏳'}} ${{item.assignee}}${{timeLabel}}</span>
               </button>
             `;
@@ -1238,7 +1245,7 @@ def serve_liff_app():
               <div class="task-name">${{idx + 1}}. ${{g.title}}</div>
               <span class="badge ${{gDone === g.items.length ? 'green' : ''}}">${{gDone}}/${{g.items.length}}</span>
             </div>
-            <div style="font-size:11px;color:var(--muted);margin-top:2px;">🕒 Giao lúc: ${{g.created_at || '--:--'}} (Chạm tên để Hoàn tất / Hủy)</div>
+            <div style="font-size:11px;color:var(--muted);margin-top:2px;">🕒 Giao lúc: ${{g.created_at || '--:--'}} (Chạm tên để đánh dấu Hoàn tất)</div>
             ${{chipsHtml}}
           `;
           adhocWrap.appendChild(box);
@@ -1274,8 +1281,8 @@ def serve_liff_app():
             ${{isDone ? `<div class="task-done-by">✅ Xong lúc ${{v.time_clicked}}</div>` : ''}}
           </div>
           <button class="btn ${{isDone ? 'btn-muted' : 'btn-primary'}}"
-            onclick="toggleVesinh('${{data.vesinh_session}}', '${{v.name}}', '${{nextSt}}')">
-            ${{isDone ? '✓ Xong' : 'Hoàn tất'}}
+            ${{isDone ? 'disabled style="opacity:0.75;cursor:default;"' : `onclick="toggleVesinh('${{data.vesinh_session}}', '${{v.name}}', 'done')"`}}>
+            ${{isDone ? '✓ Đã xong' : 'Hoàn tất'}}
           </button>
         `;
         vsWrap.appendChild(d);
@@ -1292,7 +1299,7 @@ def serve_liff_app():
         const nextSt = isDone ? 'waiting' : 'done';
         const btn = document.createElement('button');
         btn.className = 'chip-btn' + (isDone ? ' done' : '');
-        btn.onclick = () => toggleMeal(data.meal_session, m.name, nextSt);
+        if (isDone) {{ btn.disabled = true; btn.style.cursor = 'default'; }} else {{ btn.onclick = () => toggleMeal(data.meal_session, m.name, 'done'); }}
         btn.innerHTML = `<span>${{isDone ? '🟢' : '🍲'}} ${{m.name}}</span><span>${{m.time_clicked || ''}}</span>`;
         mealWrap.appendChild(btn);
       }});
@@ -1580,8 +1587,27 @@ def handle_postback(event):
                         FlexSendMessage(alt_text=alt_text, contents=updated_flex_content),
                         group_id=event_group_id
                     )
+                else:
+                    reply_with_auto_shift(
+                        event.reply_token,
+                        TextSendMessage(text=f"✅ Đã đánh dấu hoàn tất công việc cho {resolved_assignee or user_name}."),
+                        group_id=event_group_id
+                    )
+            else:
+                reply_with_auto_shift(
+                    event.reply_token,
+                    TextSendMessage(text="ℹ️ Công việc này không còn trong danh sách hôm nay (có thể đã bị hủy hoặc đã qua ngày mới)."),
+                    group_id=event_group_id
+                )
         except Exception as e:
             print(f"Lỗi nghiêm trọng khi xử lý postback hoàn thành công việc phát sinh: {e}")
+            try:
+                line_bot_api.reply_message(
+                    event.reply_token,
+                    TextSendMessage(text=f"⚠️ Lỗi cập nhật công việc: {e}")
+                )
+            except Exception:
+                pass
         return
 
     # 2.7. Xem danh mục phiếu giảm giá (GVGS)
@@ -1603,19 +1629,23 @@ def handle_postback(event):
 
     # 2.9. Cấp mã coupon cho nhân viên (Claim coupon)
     if action == 'claim_coupon':
+        prod_key = data.get('pk')
         prod_name = data.get('prod')
+        if prod_key and not prod_name:
+            prod_name = resolve_product_name_by_key(prod_key) or ''
         cat_from_data = data.get('cat')
         user_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
 
-        success, res, remaining, category = claim_coupon_for_user(prod_name, user_name)
+        success, res, remaining, category = claim_coupon_for_user(prod_name, user_name, product_key=prod_key)
+        display_prod = prod_name or (resolve_product_name_by_key(prod_key) if prod_key else '') or 'Sản phẩm'
         if success:
             cat_name = cat_from_data or category or "Tất cả"
-            claimed_flex = build_claimed_coupon_flex(prod_name, res, remaining, user_name)
+            claimed_flex = build_claimed_coupon_flex(display_prod, res, remaining, user_name)
             code_text_msg = TextSendMessage(text=str(res))
             updated_list_flex = build_product_list_flex(cat_name)
 
             messages_to_send = [
-                FlexSendMessage(alt_text=f"🎟️ Nhận mã thành công cho {prod_name}: {res}", contents=claimed_flex),
+                FlexSendMessage(alt_text=f"🎟️ Nhận mã thành công cho {display_prod}: {res}", contents=claimed_flex),
                 code_text_msg,
                 FlexSendMessage(alt_text=f"🎟️ Phiếu giảm giá {cat_name} (Đã cập nhật)", contents=updated_list_flex)
             ]

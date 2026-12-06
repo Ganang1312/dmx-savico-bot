@@ -10,13 +10,39 @@ Hỗ trợ:
 
 import re
 import os
+import json
+import hashlib
 import pytz
 from datetime import datetime
 import time
 from config import (
     get_worksheet_cached_obj, get_cached_values, set_cached_values, run_bg_sheet_task,
-    is_date_today, safe_ws_update, reset_gspread_client
+    is_date_today, safe_ws_update, reset_gspread_client, build_postback_data
 )
+
+
+def make_product_key(product_name):
+    """Tạo khóa ngắn 10 ký tự ổn định cho tên sản phẩm để gắn vào nút postback LINE."""
+    norm = str(product_name or '').strip().lower()
+    return hashlib.md5(norm.encode('utf-8')).hexdigest()[:10]
+
+
+def resolve_product_name_by_key(product_key):
+    """Tra ngược tên sản phẩm đầy đủ từ khóa ngắn product_key trong sheet coupons."""
+    pk = str(product_key or '').strip().lower()
+    if not pk:
+        return None
+    try:
+        all_values = get_cached_values('coupons', ttl=60, create_headers=COUPON_HEADERS)
+        for row in (all_values[1:] if len(all_values) > 1 else []):
+            if len(row) < 3:
+                continue
+            r_prod = str(row[2]).strip()
+            if r_prod and make_product_key(r_prod) == pk:
+                return r_prod
+    except Exception as e:
+        print(f"Lỗi tra tên sản phẩm theo khóa {pk}: {e}")
+    return None
 
 COUPON_HEADERS = [
     'date', 'category', 'product_name', 'coupon_code',
@@ -93,13 +119,20 @@ def detect_category(product_name):
     return 'Khác', '🎁'
 
 
+def _clean_coupon_product_name(prod_part):
+    prod_clean = re.sub(r"^Mã\s*Coupon\s*\d*\s*[-:]?\s*", "", str(prod_part or ""), flags=re.IGNORECASE)
+    prod_clean = re.sub(r"^dùng\s*cho\s*", "", prod_clean, flags=re.IGNORECASE).strip(" -:")
+    return prod_clean
+
+
 def parse_coupons_text(raw_text):
     results = []
     clean_text = raw_text.replace('\u00a0', ' ').replace('：', ':').replace('–', '-').replace('—', '-')
     lines = [line.strip() for line in clean_text.split('\n') if line.strip()]
 
-    pattern = re.compile(
-        r"(?:Ngày\s*)?(\d{1,2}/\d{1,2}/\d{4})\s*:\s*(?:Mã\s*Coupon\s*\d*\s*-\s*)?(?:dùng\s*cho\s*)?([^:]+?)\s*:\s*([A-Za-z0-9_-]+)",
+    # Khớp ngày ở đầu dòng và mã coupon ở dấu ':' CUỐI CÙNG (an toàn kể cả khi tên sản phẩm có dấu ':')
+    pattern_full = re.compile(
+        r"^(?:Ngày\s*)?(\d{1,2}/\d{1,2}/\d{4})\s*:\s*(.+?)\s*:\s*([A-Za-z0-9_-]+)\s*$",
         re.IGNORECASE
     )
 
@@ -107,34 +140,36 @@ def parse_coupons_text(raw_text):
     default_date = datetime.now(tz_vietnam).strftime('%d/%m/%Y')
 
     for line in lines:
-        match = pattern.search(line)
+        match = pattern_full.search(line)
         if match:
             date_str = match.group(1).strip()
-            prod_name = match.group(2).strip()
+            prod_name = _clean_coupon_product_name(match.group(2))
             code = match.group(3).strip()
-            cat, _ = detect_category(prod_name)
-            results.append({
-                'date': date_str,
-                'category': cat,
-                'product_name': prod_name,
-                'coupon_code': code
-            })
+            if prod_name and code:
+                cat, _ = detect_category(prod_name)
+                results.append({
+                    'date': date_str,
+                    'category': cat,
+                    'product_name': prod_name,
+                    'coupon_code': code
+                })
         else:
             parts = [p.strip() for p in line.split(':') if p.strip()]
             if len(parts) >= 3:
                 date_match = re.search(r"(\d{1,2}/\d{1,2}/\d{4})", parts[0])
                 date_str = date_match.group(1) if date_match else default_date
-                prod_part = parts[1]
-                prod_clean = re.sub(r"Mã\s*Coupon\s*\d*\s*-\s*", "", prod_part, flags=re.IGNORECASE)
-                prod_clean = re.sub(r"dùng\s*cho\s*", "", prod_clean, flags=re.IGNORECASE).strip()
-                code = parts[2].split()[0].strip()
-                cat, _ = detect_category(prod_clean)
-                results.append({
-                    'date': date_str,
-                    'category': cat,
-                    'product_name': prod_clean,
-                    'coupon_code': code
-                })
+                prod_raw = ":".join(parts[1:-1]) if date_match else ":".join(parts[:-1])
+                prod_clean = _clean_coupon_product_name(prod_raw)
+                code_tokens = parts[-1].split()
+                code = code_tokens[0].strip() if code_tokens else ''
+                if prod_clean and code and re.match(r"^[A-Za-z0-9_-]+$", code):
+                    cat, _ = detect_category(prod_clean)
+                    results.append({
+                        'date': date_str,
+                        'category': cat,
+                        'product_name': prod_clean,
+                        'coupon_code': code
+                    })
 
     return results
 
@@ -220,10 +255,7 @@ def import_coupons_from_text(raw_text):
 
 
 def get_available_coupons_today(target_date_str=None):
-    if not target_date_str:
-        tz_vietnam = pytz.timezone('Asia/Ho_Chi_Minh')
-        target_date_str = datetime.now(tz_vietnam).strftime('%d/%m/%Y')
-
+    """Lấy TOÀN BỘ mã giảm giá còn khả dụng (available) trong kho, không bị ẩn do khác ngày."""
     try:
         all_values = get_cached_values('coupons', ttl=60, create_headers=COUPON_HEADERS)
         if len(all_values) <= 1:
@@ -235,12 +267,14 @@ def get_available_coupons_today(target_date_str=None):
                 continue
             r_date = str(row[0]).strip()
             r_prod = str(row[2]).strip()
+            if not r_prod:
+                continue
             r_cat_auto, _ = detect_category(r_prod)
             r_cat = r_cat_auto if r_cat_auto != 'Khác' else (str(row[1]).strip() or 'Khác')
             r_code = str(row[3]).strip()
             r_status = str(row[4]).strip().lower()
 
-            if r_status == 'available' and (is_date_today(r_date, target_date_str) or not r_date):
+            if r_status == 'available' and r_code:
                 valid.append({
                     'date': r_date,
                     'category': r_cat,
@@ -248,25 +282,6 @@ def get_available_coupons_today(target_date_str=None):
                     'coupon_code': r_code,
                     'status': r_status
                 })
-
-        if not valid:
-            for row in all_values[1:]:
-                if len(row) < 5:
-                    continue
-                r_date = str(row[0]).strip()
-                r_prod = str(row[2]).strip()
-                r_cat_auto, _ = detect_category(r_prod)
-                r_cat = r_cat_auto if r_cat_auto != 'Khác' else (str(row[1]).strip() or 'Khác')
-                r_code = str(row[3]).strip()
-                r_status = str(row[4]).strip().lower()
-                if r_status == 'available':
-                    valid.append({
-                        'date': r_date,
-                        'category': r_cat,
-                        'product_name': r_prod,
-                        'coupon_code': r_code,
-                        'status': r_status
-                    })
 
         return valid
     except Exception as e:
@@ -297,9 +312,11 @@ def get_coupons_summary_by_category(target_date_str=None):
     return summary
 
 
-def claim_coupon_for_user(product_name, user_display_name, target_date_str=None):
+def claim_coupon_for_user(product_name, user_display_name, target_date_str=None, product_key=None):
     """
     Cấp 1 mã giảm giá của sản phẩm cho nhân viên (cập nhật RAM tức thì chống trùng + ghi Sheet chạy ngầm).
+    Hỗ trợ khớp bằng product_key (ngắn, an toàn với ký tự đặc biệt) hoặc tên sản phẩm đầy đủ,
+    và tính tổng số mã còn lại trên toàn bộ kho.
     """
     tz_vietnam = pytz.timezone('Asia/Ho_Chi_Minh')
     if not target_date_str:
@@ -309,47 +326,51 @@ def claim_coupon_for_user(product_name, user_display_name, target_date_str=None)
     try:
         all_values = get_cached_values('coupons', ttl=60, create_headers=COUPON_HEADERS)
         if len(all_values) <= 1:
-            cat_guess, _ = detect_category(product_name)
+            cat_guess, _ = detect_category(product_name or '')
             return False, "Hiện chưa có phiếu giảm giá nào trong hệ thống.", 0, cat_guess
 
-        target_p = str(product_name).strip().lower()
-        available_indices = []
+        target_p = str(product_name or '').strip().lower()
+        target_pk = str(product_key or '').strip().lower()
+        today_matches = []
+        other_matches = []
         category_found = ""
+        resolved_prod_display = product_name or ""
 
         for row_idx, row in enumerate(all_values[1:], start=2):
             if len(row) < 5:
                 continue
             r_date = str(row[0]).strip()
             r_cat = str(row[1]).strip()
-            r_prod = str(row[2]).strip().lower()
+            r_prod_raw = str(row[2]).strip()
+            r_prod = r_prod_raw.lower()
             r_code = str(row[3]).strip()
             r_status = str(row[4]).strip().lower()
 
-            if r_prod == target_p:
+            matched = False
+            if target_pk and r_prod_raw and make_product_key(r_prod_raw) == target_pk:
+                matched = True
+            elif target_p and r_prod == target_p:
+                matched = True
+
+            if matched:
+                if not resolved_prod_display:
+                    resolved_prod_display = r_prod_raw
                 if not category_found:
-                    category_found = r_cat
-                if r_status == 'available' and (is_date_today(r_date, target_date_str) or not r_date):
-                    available_indices.append((row_idx, r_code))
+                    r_cat_auto, _ = detect_category(r_prod_raw)
+                    category_found = r_cat_auto if r_cat_auto != 'Khác' else (r_cat or 'Khác')
+                if r_status == 'available' and r_code:
+                    if is_date_today(r_date, target_date_str) or not r_date:
+                        today_matches.append((row_idx, r_code))
+                    else:
+                        other_matches.append((row_idx, r_code))
 
-        if not available_indices:
-            for row_idx, row in enumerate(all_values[1:], start=2):
-                if len(row) < 5:
-                    continue
-                r_cat = str(row[1]).strip()
-                r_prod = str(row[2]).strip().lower()
-                r_code = str(row[3]).strip()
-                r_status = str(row[4]).strip().lower()
-
-                if r_prod == target_p and r_status == 'available':
-                    if not category_found:
-                        category_found = r_cat
-                    available_indices.append((row_idx, r_code))
+        available_indices = today_matches + other_matches
 
         if not category_found:
-            category_found, _ = detect_category(product_name)
+            category_found, _ = detect_category(resolved_prod_display)
 
         if not available_indices:
-            return False, f"Đã hết phiếu giảm giá cho {product_name}!", 0, category_found
+            return False, f"Đã hết phiếu giảm giá cho {resolved_prod_display or 'sản phẩm này'}!", 0, category_found
 
         target_row_idx, chosen_code = available_indices[0]
         remaining_count = len(available_indices) - 1
@@ -436,7 +457,7 @@ def build_category_menu_flex(target_date_str=None):
                 "contents": [
                     {
                         "type": "text",
-                        "text": "Hiện tại chưa có phiếu giảm giá nào cho ngày hôm nay.\nQuản lý có thể nạp mã bằng lệnh:\n`ADD COUPON:` kèm danh sách mã.",
+                        "text": "Hiện tại kho phiếu giảm giá đang trống.\nQuản lý có thể nạp mã bằng lệnh:\n`ADD COUPON:` kèm danh sách mã.",
                         "wrap": True,
                         "size": "sm",
                         "color": "#666666"
@@ -513,7 +534,7 @@ def build_category_menu_flex(target_date_str=None):
                     "action": {
                         "type": "postback",
                         "label": "Xem mã",
-                        "data": f"action=view_coupon_cat&cat={cat}"
+                        "data": build_postback_data({'action': 'view_coupon_cat', 'cat': cat})
                     },
                     "style": "primary",
                     "color": "#0288D1",
@@ -546,7 +567,7 @@ def build_category_menu_flex(target_date_str=None):
                 },
                 {
                     "type": "text",
-                    "text": f"📅 Ngày: {target_date_str}  |  Bấm 'Xem mã' để chọn model",
+                    "text": f"📦 Kho còn {sum(v['count'] for v in summary.values())} phiếu  |  Bấm 'Xem mã' để chọn model",
                     "size": "xxs",
                     "color": "#B3E5FC",
                     "margin": "xs"
@@ -631,114 +652,134 @@ def build_product_list_flex(category, target_date_str=None):
             }
         }
 
-    prod_components = []
-    for prod_name, count in cat_info['products'].items():
-        prod_box = {
-            "type": "box",
-            "layout": "vertical",
-            "paddingAll": "sm",
-            "margin": "xs",
-            "contents": [
-                {
-                    "type": "text",
-                    "text": prod_name,
-                    "weight": "bold",
-                    "size": "xs",
-                    "wrap": True,
-                    "color": "#111111"
-                },
-                {
-                    "type": "box",
-                    "layout": "horizontal",
-                    "alignItems": "center",
-                    "spacing": "sm",
-                    "marginTop": "xs",
-                    "contents": [
-                        {
-                            "type": "text",
-                            "text": f"🟢 Còn {count} phiếu",
-                            "size": "xxs",
-                            "color": "#059669",
-                            "weight": "bold",
-                            "flex": 1
-                        },
-                        {
-                            "type": "button",
-                            "action": {
-                                "type": "postback",
-                                "label": "🎟️ Lấy mã",
-                                "data": f"action=claim_coupon&cat={target_cat_title}&prod={prod_name}"
-                            },
-                            "style": "primary",
-                            "color": "#00B33C",
-                            "height": "sm",
-                            "flex": 0,
-                            "width": "85px"
-                        }
-                    ]
-                }
-            ]
-        }
-        prod_components.append(prod_box)
-        prod_components.append({"type": "separator"})
+    items_list = list(cat_info['products'].items())
+    # Tự động chia trang thành carousel nếu ngành hàng có nhiều model (tránh vượt giới hạn 50KB của LINE)
+    page_size = 10
+    pages = [items_list[i:i + page_size] for i in range(0, len(items_list), page_size)][:10]
 
-    if prod_components and prod_components[-1].get("type") == "separator":
-        prod_components.pop()
-
-    flex_content = {
-        "type": "bubble",
-        "size": "mega",
-        "header": {
-            "type": "box",
-            "layout": "vertical",
-            "backgroundColor": "#0288D1",
-            "paddingTop": "14px",
-            "paddingBottom": "14px",
-            "paddingStart": "16px",
-            "paddingEnd": "16px",
-            "contents": [
-                {
-                    "type": "text",
-                    "text": f"{icon} PHIẾU GIẢM GIÁ {target_cat_title.upper()}",
-                    "weight": "bold",
-                    "size": "md",
-                    "color": "#FFFFFF"
-                },
-                {
-                    "type": "text",
-                    "text": f"📅 Ngày: {target_date_str}  |  Bấm 'Lấy mã' để nhận phiếu",
-                    "size": "xxs",
-                    "color": "#B3E5FC",
-                    "margin": "xs"
-                }
-            ]
-        },
-        "body": {
-            "type": "box",
-            "layout": "vertical",
-            "spacing": "xs",
-            "paddingAll": "sm",
-            "contents": prod_components
-        },
-        "footer": {
-            "type": "box",
-            "layout": "vertical",
-            "paddingAll": "sm",
-            "contents": [
-                {
-                    "type": "button",
-                    "action": {
-                        "type": "postback",
-                        "label": "🔙 Quay lại danh mục",
-                        "data": "action=view_coupon_menu"
+    def _make_prod_bubble(page_items, page_idx, total_pages):
+        prod_components = []
+        for prod_name, count in page_items:
+            pk = make_product_key(prod_name)
+            pb_data = build_postback_data({
+                'action': 'claim_coupon',
+                'pk': pk,
+                'cat': target_cat_title
+            })
+            prod_box = {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "sm",
+                "margin": "xs",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": prod_name,
+                        "weight": "bold",
+                        "size": "xs",
+                        "wrap": True,
+                        "color": "#111111"
                     },
-                    "style": "secondary",
-                    "height": "sm"
-                }
-            ]
+                    {
+                        "type": "box",
+                        "layout": "horizontal",
+                        "alignItems": "center",
+                        "spacing": "sm",
+                        "marginTop": "xs",
+                        "contents": [
+                            {
+                                "type": "text",
+                                "text": f"🟢 Còn {count} phiếu",
+                                "size": "xxs",
+                                "color": "#059669",
+                                "weight": "bold",
+                                "flex": 1
+                            },
+                            {
+                                "type": "button",
+                                "action": {
+                                    "type": "postback",
+                                    "label": "🎟️ Lấy mã",
+                                    "data": pb_data
+                                },
+                                "style": "primary",
+                                "color": "#00B33C",
+                                "height": "sm",
+                                "flex": 0,
+                                "width": "85px"
+                            }
+                        ]
+                    }
+                ]
+            }
+            prod_components.append(prod_box)
+            prod_components.append({"type": "separator"})
+
+        if prod_components and prod_components[-1].get("type") == "separator":
+            prod_components.pop()
+
+        page_suffix = f" ({page_idx}/{total_pages})" if total_pages > 1 else ""
+        return {
+            "type": "bubble",
+            "size": "mega",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#0288D1",
+                "paddingTop": "14px",
+                "paddingBottom": "14px",
+                "paddingStart": "16px",
+                "paddingEnd": "16px",
+                "contents": [
+                    {
+                        "type": "text",
+                        "text": f"{icon} PHIẾU GIẢM GIÁ {target_cat_title.upper()}{page_suffix}",
+                        "weight": "bold",
+                        "size": "md",
+                        "color": "#FFFFFF"
+                    },
+                    {
+                        "type": "text",
+                        "text": f"📦 Còn {cat_info['count']} phiếu ({len(items_list)} model)  |  Bấm 'Lấy mã' để nhận",
+                        "size": "xxs",
+                        "color": "#B3E5FC",
+                        "margin": "xs"
+                    }
+                ]
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "spacing": "xs",
+                "paddingAll": "sm",
+                "contents": prod_components
+            },
+            "footer": {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "sm",
+                "contents": [
+                    {
+                        "type": "button",
+                        "action": {
+                            "type": "postback",
+                            "label": "🔙 Quay lại danh mục",
+                            "data": "action=view_coupon_menu"
+                        },
+                        "style": "secondary",
+                        "height": "sm"
+                    }
+                ]
+            }
         }
-    }
-    return flex_content
+
+    bubbles = [_make_prod_bubble(pg, i + 1, len(pages)) for i, pg in enumerate(pages)]
+    if len(bubbles) == 1:
+        return bubbles[0]
+    # Đảm bảo toàn bộ carousel luôn dưới ngưỡng 46KB của LINE
+    while len(bubbles) > 1 and len(json.dumps({"type": "carousel", "contents": bubbles}, ensure_ascii=False).encode("utf-8")) > 46000:
+        bubbles.pop()
+    return {"type": "carousel", "contents": bubbles} if len(bubbles) > 1 else bubbles[0]
 
 
 def build_claimed_coupon_flex(product_name, coupon_code, remaining_count, user_display_name):

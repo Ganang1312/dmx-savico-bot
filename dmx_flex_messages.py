@@ -258,32 +258,42 @@ def find_td_config(name, config_map):
 
 def determine_is_sl(comp_type, nganh_clean, sl=0.0, dt=0.0, tg=0.0, config_obj=None):
     """
-    Chuẩn hóa xác định chỉ tiêu là Sản Lượng (isSL=True) hay Doanh Thu (isSL=False)
-    đồng bộ 100% với baocao_luyke.html & baocao_realtime.html:
-    1. compType in (2, 6) hoặc nhóm từ khóa ('sim', 'camera', 'nạp rút', 'thẻ tín dụng'): SL
-    2. compType in (1, 3, 4, 5): DT
-    3. Fallback: so sánh tỷ lệ hoàn thành khi sl > 0 và dt > 0
-    4. Ưu tiên cấu hình isSL từ Config_ThiDua nếu có
+    Chuẩn hóa xác định chỉ tiêu là Sản Lượng (isSL=True) hay Doanh Thu (isSL=False):
+    1. Ưu tiên cấu hình isSL từ Config_ThiDua nếu có khai báo rõ
+    2. Tiếp theo ưu tiên mã loại thi đua (competitionType) từ dữ liệu gốc BI:
+       - (2, 6): Sản lượng (SL)
+       - (1, 3, 4, 5): Doanh thu (DT)
+    3. Nếu thiếu competitionType: tự đối chiếu tỷ lệ thực hiện giữa SL và DT so với Target
+       (giống logic báo cáo nhân viên)
+    4. Chỉ dùng từ khóa dự phòng khi chưa có số thực hiện (không ép 'bảo hiểm' thành SL
+       vì Bảo Hiểm Tổng là chỉ tiêu Doanh thu).
     """
-    comp_type_num = int(parse_number(comp_type)) if comp_type is not None else 0
-    clean = str(nganh_clean).lower().strip()
-    
-    is_sl = False
-    if comp_type_num in (2, 6) or any(k in clean for k in ['sim', 'camera', 'nạp rút', 'thẻ tín dụng', 'mở thẻ', 'vay tiền', 'bảo hiểm']):
-        is_sl = True
-    elif comp_type_num in (1, 3, 4, 5):
-        is_sl = False
-    else:
-        is_sl = sl > 0 and (dt == 0 or abs((sl / tg) - 1.0) < abs((dt / tg) - 1.0)) if tg > 0 else (sl > 0 and dt == 0)
-
     if config_obj and isinstance(config_obj, dict):
         cfg_is_sl = config_obj.get("isSL")
         if cfg_is_sl is not None:
             parsed = parse_is_sl(cfg_is_sl)
             if parsed is not None:
-                is_sl = parsed
+                return parsed
 
-    return is_sl
+    comp_type_num = int(parse_number(comp_type)) if comp_type is not None else 0
+    if comp_type_num in (2, 6):
+        return True
+    if comp_type_num in (1, 3, 4, 5):
+        return False
+
+    if sl > 0 or dt > 0:
+        if tg > 0:
+            if dt == 0:
+                return True
+            if sl == 0:
+                return False
+            return abs((sl / tg) - 1.0) < abs((dt / tg) - 1.0)
+        return sl > 0 and dt == 0
+
+    clean = str(nganh_clean).lower().strip()
+    if any(k in clean for k in ['sim', 'camera', 'nạp rút', 'thẻ tín dụng', 'mở thẻ', 'vay tiền']):
+        return True
+    return False
 
 def fmt_val_td(val, is_sl=False):
     """
@@ -966,45 +976,24 @@ def build_luyke_flex():
         }
     ]
     
-    # BẢNG 1: CHI TIẾT DOANH THU LŨY KẾ (Bảng chính phẳng, sạch mắt)
+    # BẢNG 1: CHI TIẾT DOANH THU LŨY KẾ (Gọn 4 cột, bỏ Target & %HT do không có dữ liệu chi tiết ngành)
     table_card_contents = [
         {"type": "text", "text": "📊 CHI TIẾT DOANH THU LŨY KẾ", "size": "xxs", "color": "#0284c7", "weight": "bold", "margin": "xs"}
     ]
-    headers1 = ["STT", "Ngành hàng", "SL", "DTQĐ", "Target", "%HT"]
-    weights1 = [1, 3, 1, 2, 2, 2]
-    aligns1 = ["start", "start", "center", "center", "center", "end"]
+    headers1 = ["STT", "Ngành hàng", "SL", "DTQĐ"]
+    weights1 = [1, 5, 2, 3]
+    aligns1 = ["start", "start", "center", "end"]
     table_card_contents.append(make_table_header(headers1, weights1, aligns1, bg_color="#0284c7"))
     table_card_contents.append({"type": "separator", "color": "#cbd5e1", "margin": "xs"})
     
     for idx, b in enumerate(parsed_bi[:6]):
-        vals = [idx+1, b['name'], fmt_num(b["sl"]), fmt_num(b["dt"]), fmt_num(b["tg"]), f"{b['ht']*100:.0f}%"]
-        colors = ["#64748b", "#0f172a", "#0f172a", "#0284c7", "#475569", get_color_class(b["ht"])]
+        vals = [idx+1, b['name'], fmt_num(b["sl"]), fmt_num(b["dt"])]
+        colors = ["#64748b", "#0f172a", "#0f172a", "#0284c7"]
         table_card_contents.append(make_table_row(vals, weights1, aligns1, colors))
-        
-        # Mini 3px progress bar
-        table_card_contents.append({
-            "type": "box",
-            "layout": "vertical",
-            "backgroundColor": "#e2e8f0",
-            "height": "3px",
-            "cornerRadius": "sm",
-            "margin": "xs",
-            "contents": [
-                {
-                    "type": "box",
-                    "layout": "vertical",
-                    "backgroundColor": get_color_class(b["ht"]),
-                    "height": "3px",
-                    "cornerRadius": "sm",
-                    "width": f"{min(100, max(2, round(b['ht'] * 100)))}%",
-                    "contents": [{"type": "filler"}]
-                }
-            ]
-        })
     
     tot_sl = sum(x["sl"] for x in parsed_bi)
-    tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(tDT), fmt_num(tTG), f"{totalHT*100:.0f}%"]
-    tot_colors = ["#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff"]
+    tot_vals = ["⭐", "TỔNG CỘNG", fmt_num(tot_sl), fmt_num(tDT)]
+    tot_colors = ["#ffffff", "#ffffff", "#ffffff", "#ffffff"]
     table_card_contents.append(make_table_row(tot_vals, weights1, aligns1, tot_colors, bold=True, bg_color="#f59e0b"))
 
     body_contents.append({
@@ -2625,9 +2614,10 @@ def build_realtime_flex(detail_limit=None):
         target_effective = target_day if target_day > 0 else lk_info["mt_ngay"]
         
         comp_type_rt = get_key_val(r, "competitiontype", "competitionType", "phân loại", "loại", default=None)
-        is_sl_rt = determine_is_sl(comp_type_rt, nganh_clean, sl=rt_sl, dt=rt_dt, tg=target_effective, config_obj=c_obj)
-        if not is_sl_rt and lk_info.get("is_sl") is True:
-            is_sl_rt = True
+        if (comp_type_rt is None or int(parse_number(comp_type_rt)) == 0) and (not c_obj or c_obj.get("isSL") is None) and nganh_clean in thi_dua_luy_ke:
+            is_sl_rt = bool(lk_info.get("is_sl", False))
+        else:
+            is_sl_rt = determine_is_sl(comp_type_rt, nganh_clean, sl=rt_sl, dt=rt_dt, tg=target_effective, config_obj=c_obj)
                 
         actual = rt_sl if is_sl_rt else rt_dt
         ht_target = actual / target_effective if target_effective > 0 else (1.0 if actual > 0 else 0.0)

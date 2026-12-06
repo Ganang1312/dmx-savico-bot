@@ -12,7 +12,7 @@ from config import (
     CLIENT, SHEET_NAME, WORKSHEET_SCHEDULES_NAME, WORKSHEET_MEAL_TRACKER_NAME,
     get_spreadsheet, get_cached_values, get_cached_records,
     set_cached_values, run_bg_sheet_task, get_worksheet_cached_obj, values_to_records,
-    is_date_today, sync_table_to_sheet_bg
+    is_date_today, sync_table_to_sheet_bg, build_postback_data
 )
 
 # Định nghĩa Header chuẩn (8 cột)
@@ -547,7 +547,7 @@ def generate_meal_flex(group_id, session_type):
         else:
             right_side = {
                 "type": "button", "style": "secondary", "height": "sm", 
-                "action": {"type": "postback", "label": "🍲", "data": f"action=meal_checkin&session={session_type}&name={name}&target_status=done"},
+                "action": {"type": "postback", "label": "🍲", "data": build_postback_data({"action": "meal_checkin", "session": session_type, "name": name, "target_status": "done"})},
                 "flex": 0, "width": "40px", "margin": "xs"
             }
             

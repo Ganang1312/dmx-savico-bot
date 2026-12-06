@@ -2,6 +2,7 @@ from datetime import datetime
 import pytz
 import uuid
 import re
+import json
 import unicodedata
 import gspread
 
@@ -11,8 +12,12 @@ from config import (
     get_spreadsheet, MAIN_CHECKLIST_GROUP_ID, is_kho_checklist_group, get_liff_url,
     get_cached_values, get_cached_records, set_cached_values,
     run_bg_sheet_task, get_worksheet_cached_obj, values_to_records,
-    is_date_today, sync_table_to_sheet_bg
+    is_date_today, sync_table_to_sheet_bg, build_postback_data
 )
+
+
+def _flex_json_bytes(obj):
+    return len(json.dumps(obj, ensure_ascii=False).encode('utf-8'))
 
 TRACKER_HEADERS = ['group_id', 'date', 'task_id', 'name', 'time', 'status', 'user_name']
 ADHOC_HEADERS = ['group_id', 'date', 'assignee', 'task_id', 'task_name', 'status', 'completed_by', 'completed_at', 'created_at']
@@ -503,7 +508,7 @@ def generate_checklist_flex(group_id, shift_type, all_records_prefetched=None):
                 "action": {
                     "type": "postback",
                     "label": "Hoàn tất",
-                    "data": f"action=complete_task&task_id={task['id']}&shift={shift_type}&target_status=complete&group_id={group_id}"
+                    "data": build_postback_data({"action": "complete_task", "task_id": task["id"], "shift": shift_type, "target_status": "complete", "group_id": group_id})
                 },
                 "style": "primary",
                 "color": "#0284C7",
@@ -1051,7 +1056,7 @@ def generate_adhoc_flex(group_id, assignee, tasks_data=None):
                 "action": {
                     "type": "postback",
                     "label": "Hoàn tất",
-                    "data": f"action=complete_adhoc_task&task_id={task_id}&assignee={assignee}&target_status=complete"
+                    "data": build_postback_data({"action": "complete_adhoc_task", "task_id": task_id, "assignee": str(assignee)[:25], "target_status": "complete"})
                 },
                 "style": "primary",
                 "color": "#00B33C",
@@ -1289,7 +1294,7 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                             "action": {
                                 "type": "postback",
                                 "label": "✓ Hoàn tất",
-                                "data": f"action=complete_adhoc_task&task_id={t_id}&assignee={assignee}&target_status=complete"
+                                "data": build_postback_data({"action": "complete_adhoc_task", "task_id": t_id, "assignee": str(assignee)[:25], "target_status": "complete"})
                             },
                             "style": "primary",
                             "color": "#10B981",
@@ -1336,7 +1341,7 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                         "action": {
                             "type": "postback",
                             "label": "Hoàn tất",
-                            "data": f"action=complete_adhoc_task&task_id={t_id}&assignee={assignee}&target_status=complete"
+                            "data": build_postback_data({"action": "complete_adhoc_task", "task_id": t_id, "assignee": str(assignee)[:25], "target_status": "complete"})
                         },
                         "contents": [
                             {
@@ -1933,28 +1938,87 @@ def generate_today_adhoc_flex(group_id):
             }
         ]
 
-        flex_content = {
-            "type": "bubble",
-            "size": "mega",
-            "header": {
-                "type": "box",
-                "layout": "vertical",
-                "backgroundColor": "#0369A1",
-                "paddingTop": "14px",
-                "paddingBottom": "14px",
-                "paddingStart": "16px",
-                "paddingEnd": "16px",
-                "contents": header_contents
-            },
-            "body": {
-                "type": "box",
-                "layout": "vertical",
-                "spacing": "xs",
-                "paddingAll": "md",
-                "backgroundColor": "#FFFFFF",
-                "contents": task_components
+        def _build_adhoc_bubble(body_items):
+            return {
+                "type": "bubble",
+                "size": "mega",
+                "header": {
+                    "type": "box",
+                    "layout": "vertical",
+                    "backgroundColor": "#0369A1",
+                    "paddingTop": "14px",
+                    "paddingBottom": "14px",
+                    "paddingStart": "16px",
+                    "paddingEnd": "16px",
+                    "contents": header_contents
+                },
+                "body": {
+                    "type": "box",
+                    "layout": "vertical",
+                    "spacing": "xs",
+                    "paddingAll": "md",
+                    "backgroundColor": "#FFFFFF",
+                    "contents": body_items
+                }
             }
-        }
+
+        flex_content = _build_adhoc_bubble(task_components)
+
+        # Chống vượt giới hạn 50KB của LINE (giữ tối đa ~36KB để ghép chung Checklist vẫn an toàn)
+        if _flex_json_bytes(flex_content) > 36000 and len(ordered_tasks) > 1:
+            compact_components = [task_components[0]]
+            for stt_i, (item_i, full_card) in enumerate(zip(ordered_tasks, task_components[1:]), start=1):
+                all_a = (
+                    [a for b_list in item_i['branches'].values() for a in b_list]
+                    if item_i.get('is_branched') else item_i.get('assignees', [])
+                )
+                d_cnt = sum(1 for a in all_a if a.get('status') == 'complete')
+                t_cnt = len(all_a)
+                if t_cnt > 0 and d_cnt == t_cnt:
+                    # Thu gọn các đầu việc đã hoàn tất 100% thành 1 dòng gọn
+                    compact_components.append({
+                        "type": "box",
+                        "layout": "horizontal",
+                        "backgroundColor": "#F0FDF4",
+                        "borderColor": "#86EFAC",
+                        "borderWidth": "1px",
+                        "cornerRadius": "md",
+                        "paddingAll": "sm",
+                        "margin": "xs",
+                        "alignItems": "center",
+                        "contents": [
+                            {"type": "text", "text": f"✅ {stt_i}. {item_i['title']}", "size": "xs", "color": "#15803D", "weight": "bold", "flex": 1, "wrap": True},
+                            {"type": "text", "text": f"{d_cnt}/{t_cnt}", "size": "xxs", "color": "#15803D", "weight": "bold", "flex": 0}
+                        ]
+                    })
+                else:
+                    compact_components.append(full_card)
+
+            flex_content = _build_adhoc_bubble(compact_components)
+
+            # Nếu vẫn > 38KB (quá nhiều đầu việc đang chạy cùng lúc), giữ các việc mới nhất + ghi chú mở Web App
+            if _flex_json_bytes(flex_content) > 38000:
+                progress_box = compact_components[0]
+                cards = compact_components[1:]
+                kept = []
+                omitted = 0
+                for c in reversed(cards):
+                    candidate = [progress_box] + list(reversed(kept + [c]))
+                    if _flex_json_bytes(_build_adhoc_bubble(candidate)) <= 36500:
+                        kept.append(c)
+                    else:
+                        omitted += 1
+                kept.reverse()
+                if omitted > 0:
+                    kept.insert(0, {
+                        "type": "text",
+                        "text": f"ℹ️ Đang ẩn bớt {omitted} đầu việc cũ để tránh quá tải LINE. Gõ 'app' để xem toàn bộ.",
+                        "size": "xxs",
+                        "color": "#B45309",
+                        "wrap": True,
+                        "margin": "xs"
+                    })
+                flex_content = _build_adhoc_bubble([progress_box] + kept)
 
         return flex_content
     except Exception as e:
@@ -2075,10 +2139,14 @@ def build_work_carousel(checklist_bubble, adhoc_bubble):
         bubbles.append(adhoc_bubble)
 
     if len(bubbles) >= 2:
-        return {
+        carousel = {
             "type": "carousel",
             "contents": bubbles
         }
+        # Nếu ghép cả 2 thẻ vượt giới hạn 48KB của LINE, ưu tiên trả về thẻ công việc giao thêm để không bị treo
+        if _flex_json_bytes(carousel) > 48000:
+            return adhoc_bubble
+        return carousel
     elif len(bubbles) == 1:
         return bubbles[0]
     return None

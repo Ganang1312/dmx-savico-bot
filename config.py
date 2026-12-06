@@ -119,10 +119,28 @@ def get_today_str():
     return datetime.now(tz_vietnam).strftime('%Y-%m-%d')
 
 
+def _parse_date_ymd(date_str):
+    """Chuyển chuỗi ngày (YYYY-MM-DD, DD/MM/YYYY, hoặc MM/DD/YYYY nếu số giữa > 12) về tuple (Y, M, D)."""
+    s = str(date_str or '').strip()
+    if not s:
+        return None
+    parts = [int(p) for p in re.split(r'[-/.]', s.split()[0]) if p.isdigit()]
+    if len(parts) != 3:
+        return None
+    a, b, c = parts
+    if a > 1000:
+        return (a, b, c)  # YYYY-MM-DD
+    if c > 1000:
+        if b > 12:
+            return (c, a, b)  # MM/DD/YYYY (Google Sheets US auto-format)
+        return (c, b, a)      # DD/MM/YYYY (chuẩn Việt Nam)
+    return None
+
+
 def is_date_today(date_str, today_str=None):
     """
-    So khớp ngày an toàn, chấp nhận mọi định dạng YYYY-MM-DD, DD/MM/YYYY, D/M/YYYY
-    hoặc MM/DD/YYYY khi Google Sheets tự động format cột ngày.
+    So khớp ngày an toàn theo đúng thứ tự (Năm, Tháng, Ngày),
+    tránh nhầm lẫn giữa 06/12 và 12/06.
     """
     d = str(date_str or '').strip()
     if not d:
@@ -130,14 +148,31 @@ def is_date_today(date_str, today_str=None):
     t = str(today_str or get_today_str()).strip()
     if d == t:
         return True
-    try:
-        parts_d = [int(p) for p in re.split(r'[-/.]', d.split()[0]) if p.isdigit()]
-        parts_t = [int(p) for p in re.split(r'[-/.]', t.split()[0]) if p.isdigit()]
-        if len(parts_d) == 3 and len(parts_t) == 3:
-            return sorted(parts_d) == sorted(parts_t)
-    except Exception:
-        pass
+    ymd_d = _parse_date_ymd(d)
+    ymd_t = _parse_date_ymd(t)
+    if ymd_d and ymd_t:
+        return ymd_d == ymd_t
     return False
+
+
+def build_postback_data(params, max_bytes=295):
+    """
+    Tạo chuỗi postback data an toàn cho LINE (URL-encode đầy đủ & không vượt giới hạn 300 byte).
+    """
+    import urllib.parse
+    clean = {k: str(v) for k, v in params.items() if v is not None}
+    encoded = urllib.parse.urlencode(clean, doseq=False)
+    if len(encoded.encode('utf-8')) <= max_bytes:
+        return encoded
+    # Nếu quá dài, rút gọn các trường văn bản phụ (assignee/name/cat/prod) theo thứ tự ưu tiên
+    for trim_key in ('assignee', 'name', 'prod', 'cat'):
+        if trim_key in clean and len(encoded.encode('utf-8')) > max_bytes:
+            val = clean[trim_key]
+            while val and len(encoded.encode('utf-8')) > max_bytes:
+                val = val[:-2]
+                clean[trim_key] = val
+                encoded = urllib.parse.urlencode(clean, doseq=False)
+    return encoded[:max_bytes]
 
 
 # ============================================================================
