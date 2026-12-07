@@ -1953,6 +1953,20 @@ def generate_today_adhoc_flex(group_id):
         ]
 
         def _build_adhoc_bubble(body_items):
+            footer_btns = [
+                {
+                    "type": "button",
+                    "action": {
+                        "type": "postback",
+                        "label": "🔔 Nhắc người chưa xong",
+                        "data": "action=quick_cmd&cmd=NHACVIEC"
+                    },
+                    "style": "secondary",
+                    "height": "sm",
+                    "flex": 1
+                }
+            ]
+
             return {
                 "type": "bubble",
                 "size": "mega",
@@ -1973,6 +1987,13 @@ def generate_today_adhoc_flex(group_id):
                     "paddingAll": "md",
                     "backgroundColor": "#FFFFFF",
                     "contents": body_items
+                },
+                "footer": {
+                    "type": "box",
+                    "layout": "horizontal",
+                    "spacing": "xs",
+                    "paddingAll": "sm",
+                    "contents": footer_btns
                 }
             }
 

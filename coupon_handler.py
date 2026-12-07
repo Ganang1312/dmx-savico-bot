@@ -12,6 +12,7 @@ import re
 import os
 import json
 import hashlib
+import unicodedata
 import pytz
 from datetime import datetime
 import time
@@ -916,8 +917,19 @@ def build_claimed_coupon_flex(product_name, coupon_code, remaining_count, user_d
         "footer": {
             "type": "box",
             "layout": "vertical",
+            "spacing": "xs",
             "paddingAll": "sm",
             "contents": [
+                {
+                    "type": "button",
+                    "action": {
+                        "type": "postback",
+                        "label": "♻️ Bấm nhầm? Trả mã về kho (15p)",
+                        "data": build_postback_data({"action": "return_coupon", "code": coupon_code})
+                    },
+                    "style": "secondary",
+                    "height": "sm"
+                },
                 {
                     "type": "button",
                     "action": {
@@ -932,3 +944,314 @@ def build_claimed_coupon_flex(product_name, coupon_code, remaining_count, user_d
         }
     }
     return flex_content
+
+
+def _norm_vi(text):
+    s = str(text or '').lower().strip().replace('đ', 'd')
+    return ''.join(c for c in unicodedata.normalize('NFD', s) if unicodedata.category(c) != 'Mn')
+
+
+def return_coupon_to_warehouse(coupon_code, user_display_name, max_minutes=15):
+    """Trả mã giảm giá đã lấy nhầm về lại kho (trong vòng max_minutes phút)."""
+    code_target = str(coupon_code or '').strip().upper()
+    if not code_target:
+        return False, "Thiếu mã giảm giá cần trả."
+
+    tz_vietnam = pytz.timezone('Asia/Ho_Chi_Minh')
+    now_dt = datetime.now(tz_vietnam)
+
+    try:
+        all_values = get_cached_values('coupons', ttl=60, create_headers=COUPON_HEADERS)
+        if len(all_values) <= 1:
+            return False, "Kho mã hiện đang trống."
+
+        target_row_idx = None
+        prod_name = ""
+        for idx, row in enumerate(all_values[1:], start=2):
+            if len(row) < 5:
+                continue
+            if str(row[3]).strip().upper() == code_target:
+                st = str(row[4]).strip().lower()
+                if st == 'available':
+                    return False, f"Mã `{code_target}` hiện đã ở trạng thái sẵn dùng trong kho."
+                used_at_str = str(row[6]).strip() if len(row) > 6 else ''
+                if used_at_str and max_minutes > 0:
+                    try:
+                        used_dt = tz_vietnam.localize(datetime.strptime(used_at_str, '%H:%M %d/%m/%Y'))
+                        diff_mins = (now_dt - used_dt).total_seconds() / 60.0
+                        if diff_mins > max_minutes:
+                            return False, f"Mã `{code_target}` đã lấy quá {max_minutes} phút (lúc {used_at_str}), không thể tự trả về kho."
+                    except Exception:
+                        pass
+                target_row_idx = idx
+                prod_name = str(row[2]).strip()
+                break
+
+        if not target_row_idx:
+            return False, f"Không tìm thấy mã `{code_target}` trong hệ thống."
+
+        mem_row = all_values[target_row_idx - 1]
+        while len(mem_row) < 7:
+            mem_row.append('')
+        mem_row[4] = 'available'
+        mem_row[5] = ''
+        mem_row[6] = ''
+        set_cached_values('coupons', all_values)
+
+        def _bg_return_coupon(code_str, fallback_idx):
+            ws = get_or_create_coupons_worksheet()
+            if not ws:
+                raise RuntimeError("Không thể kết nối worksheet 'coupons' khi trả mã.")
+            real_idx = None
+            try:
+                col_codes = ws.col_values(4)
+                for i1, val in enumerate(col_codes, start=1):
+                    if i1 > 1 and str(val).strip().upper() == code_str:
+                        real_idx = i1
+                        break
+            except Exception:
+                pass
+            if real_idx is None:
+                real_idx = fallback_idx
+            safe_ws_update(ws, f'E{real_idx}:G{real_idx}', [['available', '', '']], raw=True)
+
+        run_bg_sheet_task(_bg_return_coupon, code_target, target_row_idx, desc=f"return_coupon_{code_target}")
+        return True, f"♻️ Đã trả mã `{code_target}` ({prod_name}) về lại kho thành công!"
+    except Exception as e:
+        print(f"Lỗi khi trả mã coupon: {e}")
+        return False, f"Lỗi khi trả mã về kho: {e}"
+
+
+def search_available_coupons(keyword):
+    """Tìm kiếm nhanh các model còn mã trong kho theo từ khóa không dấu."""
+    kw_norm = _norm_vi(keyword)
+    if not kw_norm:
+        return []
+    tokens = [t for t in kw_norm.split() if t]
+    valid = get_available_coupons_today()
+    grouped = {}
+    for c in valid:
+        prod = c.get('product_name', '')
+        cat = c.get('category', 'Khác')
+        hay = _norm_vi(f"{cat} {prod}")
+        if all(t in hay for t in tokens):
+            if prod not in grouped:
+                grouped[prod] = {'product_name': prod, 'category': cat, 'count': 0}
+            grouped[prod]['count'] += 1
+    return sorted(grouped.values(), key=lambda x: (-x['count'], x['product_name']))
+
+
+def build_coupon_search_flex(keyword):
+    """Tạo thẻ kết quả tìm mã nhanh 1 bước (ví dụ `gvgs lg`, `gvgs tivi 55`)."""
+    matches = search_available_coupons(keyword)
+    if not matches:
+        return {
+            "type": "bubble",
+            "size": "mega",
+            "header": {
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#0288D1",
+                "paddingAll": "md",
+                "contents": [
+                    {"type": "text", "text": f"🔍 TÌM MÃ GVGS: {keyword.upper()}", "weight": "bold", "size": "sm", "color": "#FFFFFF"}
+                ]
+            },
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "md",
+                "contents": [
+                    {"type": "text", "text": f"Không tìm thấy mã nào trong kho khớp từ khóa '{keyword}'.\nBấm nút bên dưới để xem toàn bộ danh mục kho.", "size": "xs", "color": "#64748B", "wrap": True}
+                ]
+            },
+            "footer": {
+                "type": "box",
+                "layout": "vertical",
+                "paddingAll": "sm",
+                "contents": [
+                    {
+                        "type": "button",
+                        "action": {"type": "postback", "label": "🎟️ Xem toàn bộ kho GVGS", "data": "action=view_coupon_menu"},
+                        "style": "primary",
+                        "color": "#0288D1",
+                        "height": "sm"
+                    }
+                ]
+            }
+        }
+
+    prod_components = []
+    for item in matches[:10]:
+        prod_name = item['product_name']
+        cat_name = item['category']
+        count = item['count']
+        pk = make_product_key(prod_name)
+        pb_data = build_postback_data({'action': 'claim_coupon', 'pk': pk, 'cat': cat_name})
+        prod_components.append({
+            "type": "box",
+            "layout": "vertical",
+            "paddingAll": "sm",
+            "margin": "xs",
+            "contents": [
+                {"type": "text", "text": prod_name, "weight": "bold", "size": "xs", "wrap": True, "color": "#111111"},
+                {
+                    "type": "box",
+                    "layout": "horizontal",
+                    "alignItems": "center",
+                    "spacing": "sm",
+                    "marginTop": "xs",
+                    "contents": [
+                        {"type": "text", "text": f"🟢 Còn {count} phiếu • {cat_name}", "size": "xxs", "color": "#059669", "weight": "bold", "flex": 1},
+                        {
+                            "type": "button",
+                            "action": {"type": "postback", "label": "🎟️ Lấy mã", "data": pb_data},
+                            "style": "primary",
+                            "color": "#00B33C",
+                            "height": "sm",
+                            "flex": 0,
+                            "width": "85px"
+                        }
+                    ]
+                }
+            ]
+        })
+        prod_components.append({"type": "separator"})
+    if prod_components and prod_components[-1].get("type") == "separator":
+        prod_components.pop()
+
+    return {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box",
+            "layout": "vertical",
+            "backgroundColor": "#0288D1",
+            "paddingAll": "md",
+            "contents": [
+                {"type": "text", "text": f"🔍 KẾT QUẢ MÃ: {keyword.upper()}", "weight": "bold", "size": "sm", "color": "#FFFFFF"},
+                {"type": "text", "text": f"Tìm thấy {len(matches)} model còn mã — Bấm 'Lấy mã' ngay", "size": "xxs", "color": "#B3E5FC", "margin": "xs"}
+            ]
+        },
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "paddingAll": "sm",
+            "contents": prod_components
+        },
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "paddingAll": "sm",
+            "contents": [
+                {
+                    "type": "button",
+                    "action": {"type": "postback", "label": "🔙 Xem toàn bộ danh mục", "data": "action=view_coupon_menu"},
+                    "style": "secondary",
+                    "height": "sm"
+                }
+            ]
+        }
+    }
+
+
+def build_coupon_audit_flex():
+    """Báo cáo kiểm soát kho GVGS cho quản lý: lịch sử lấy mã hôm nay & cảnh báo sắp hết."""
+    tz_vietnam = pytz.timezone('Asia/Ho_Chi_Minh')
+    today_dmy = datetime.now(tz_vietnam).strftime('%d/%m/%Y')
+    all_values = get_cached_values('coupons', ttl=60, create_headers=COUPON_HEADERS)
+
+    avail_by_prod = {}
+    used_today = []
+    total_avail = 0
+    for row in (all_values[1:] if len(all_values) > 1 else []):
+        if len(row) < 5:
+            continue
+        r_prod = str(row[2]).strip()
+        r_code = str(row[3]).strip()
+        r_st = str(row[4]).strip().lower()
+        r_by = str(row[5]).strip() if len(row) > 5 else ''
+        r_at = str(row[6]).strip() if len(row) > 6 else ''
+        if r_st == 'available' and r_code:
+            total_avail += 1
+            avail_by_prod[r_prod] = avail_by_prod.get(r_prod, 0) + 1
+        elif r_st == 'used' and today_dmy in r_at:
+            used_today.append({'prod': r_prod, 'code': r_code, 'by': r_by or 'NV', 'at': r_at.split()[0] if r_at else ''})
+
+    low_stock = sorted([(p, c) for p, c in avail_by_prod.items() if c <= 2], key=lambda x: x[1])
+
+    body = [
+        {
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "contents": [
+                {
+                    "type": "box", "layout": "vertical", "flex": 1, "backgroundColor": "#F0FDF4", "cornerRadius": "md", "paddingAll": "sm",
+                    "contents": [
+                        {"type": "text", "text": "🟢 Tồn kho", "size": "xxs", "color": "#166534", "align": "center", "weight": "bold"},
+                        {"type": "text", "text": f"{total_avail} mã", "size": "md", "color": "#15803D", "align": "center", "weight": "bold"}
+                    ]
+                },
+                {
+                    "type": "box", "layout": "vertical", "flex": 1, "backgroundColor": "#EFF6FF", "cornerRadius": "md", "paddingAll": "sm",
+                    "contents": [
+                        {"type": "text", "text": "📤 Đã cấp hôm nay", "size": "xxs", "color": "#1E40AF", "align": "center", "weight": "bold"},
+                        {"type": "text", "text": f"{len(used_today)} mã", "size": "md", "color": "#1D4ED8", "align": "center", "weight": "bold"}
+                    ]
+                }
+            ]
+        }
+    ]
+
+    if used_today:
+        lines = [f"• {u['at']} | {u['by']} → {u['prod'][:32]} (`{u['code']}`)" for u in used_today[-10:]]
+        body.append({
+            "type": "box", "layout": "vertical", "backgroundColor": "#F8FAFC", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": f"📋 LỊCH SỬ LẤY MÃ HÔM NAY (mới nhất {len(lines)})", "size": "xxs", "weight": "bold", "color": "#0F172A"},
+                {"type": "text", "text": "\n".join(lines), "size": "xxs", "color": "#334155", "wrap": True, "margin": "xs"}
+            ]
+        })
+    else:
+        body.append({"type": "text", "text": "Hôm nay chưa có nhân viên nào lấy mã.", "size": "xs", "color": "#64748B", "margin": "sm"})
+
+    if low_stock:
+        low_lines = [f"• {p[:38]}: còn {c} mã" for p, c in low_stock[:8]]
+        body.append({
+            "type": "box", "layout": "vertical", "backgroundColor": "#FEF2F2", "borderColor": "#FECACA", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": f"⚠️ MODEL SẮP HẾT MÃ (≤ 2 mã)", "size": "xxs", "weight": "bold", "color": "#B91C1C"},
+                {"type": "text", "text": "\n".join(low_lines), "size": "xxs", "color": "#7F1D1D", "wrap": True, "margin": "xs"}
+            ]
+        })
+
+    return {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box", "layout": "vertical", "backgroundColor": "#0F766E", "paddingAll": "md",
+            "contents": [
+                {"type": "text", "text": "📊 KIỂM SOÁT KHO COUPON (GVGS)", "weight": "bold", "size": "sm", "color": "#FFFFFF"},
+                {"type": "text", "text": f"📅 Ngày {today_dmy}", "size": "xxs", "color": "#CCFBF1", "margin": "xs"}
+            ]
+        },
+        "body": {"type": "box", "layout": "vertical", "paddingAll": "md", "contents": body}
+    }
+
+
+def get_coupons_flat_for_web():
+    """Trả về danh sách model còn mã dạng JSON cho Mini Web-App."""
+    summary = get_coupons_summary_by_category()
+    items = []
+    for cat, info in summary.items():
+        for prod_name, cnt in info.get('products', {}).items():
+            items.append({
+                'category': cat,
+                'icon': info.get('icon', '🎟️'),
+                'product_name': prod_name,
+                'product_key': make_product_key(prod_name),
+                'count': cnt
+            })
+    items.sort(key=lambda x: (x['category'], -x['count'], x['product_name']))
+    return items

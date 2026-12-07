@@ -3292,20 +3292,34 @@ def build_realtime_flex(detail_limit=None):
         },
         "footer": {
             "type": "box",
-            "layout": "vertical",
+            "layout": "horizontal",
+            "spacing": "xs",
             "backgroundColor": "#ffffff",
             "paddingAll": "sm",
             "contents": [
                 {
                     "type": "button",
                     "action": {
-                        "type": "message",
-                        "label": "👑 Xem Chi Tiết Doanh Thu NV",
-                        "text": "RTNV"
+                        "type": "postback",
+                        "label": "👑 Chi tiết NV",
+                        "data": "action=quick_cmd&cmd=RTNV"
                     },
                     "style": "primary",
                     "color": "#0284c7",
-                    "height": "sm"
+                    "height": "sm",
+                    "flex": 1
+                },
+                {
+                    "type": "button",
+                    "action": {
+                        "type": "postback",
+                        "label": "🎯 Đẩy số gấp",
+                        "data": "action=quick_cmd&cmd=DAYSO"
+                    },
+                    "style": "primary",
+                    "color": "#dc2626",
+                    "height": "sm",
+                    "flex": 1
                 }
             ]
         }
@@ -4453,3 +4467,370 @@ def build_custom_groups_messages(max_messages=LINE_MAX_MESSAGES):
         print(f"Lỗi build_custom_groups_messages: {e}")
         return None, {"error": str(e)}
 
+
+# ============================================================================
+# TÍNH NĂNG NÂNG CẤP: ĐẨY SỐ (`DAYSO`), KPI CÁ NHÂN (`KPI`), CHỐT CA (`CHOTCA`)
+# ============================================================================
+
+def _norm_staff_str(s):
+    import unicodedata
+    txt = str(s or '').lower().strip().replace('đ', 'd')
+    return ''.join(c for c in unicodedata.normalize('NFD', txt) if unicodedata.category(c) != 'Mn')
+
+
+def get_realtime_snapshot_for_ops():
+    """
+    Tổng hợp nhanh dữ liệu doanh thu hôm nay, nhân sự và nhóm thi đua sát đích
+    dùng chung cho ĐẨY SỐ, CHỐT CA, KPI cá nhân và tab Tổng Quan trên Mini Web-App.
+    """
+    tz = pytz.timezone('Asia/Ho_Chi_Minh')
+    now = datetime.now(tz)
+    now_str = now.strftime('%H:%M • %d/%m/%Y')
+
+    data = get_dashboard_data("Data_Realtime_BI,Data_Realtime_NV,Data_LuyKe_BI,Data_LuyKe_ThiDua,Config_ThiDua")
+    rt_bi = data.get("Data_Realtime_BI", []) or []
+    rt_nv = data.get("Data_Realtime_NV", []) or []
+    lk_bi = data.get("Data_LuyKe_BI", []) or []
+    lk_td = data.get("Data_LuyKe_ThiDua", []) or []
+    cfg_rows = data.get("Config_ThiDua", []) or []
+
+    # 1. Tổng DTQĐ hôm nay & cảnh báo ngành âm
+    rt_total = 0.0
+    neg_cats = []
+    for b in rt_bi:
+        nm = str(get_key_val(b, "ngành hàng", "tên ngành hàng", "nhóm ngành hàng", default="")).strip()
+        if not nm:
+            continue
+        raw_dt = parse_number(get_key_val(b, "dt quy đổi", "doanh thu quy đổi", "revenue_kfactor", "doanh thu", "revenue", default=0.0))
+        dt_val = raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
+        if nm.lower() in ("tổng", "tổng cộng", "total", "tổng siêu thị"):
+            rt_total = dt_val
+        else:
+            if dt_val < -0.5:
+                neg_cats.append({"name": shorten_name(nm), "dt": dt_val})
+    if rt_total == 0.0 and rt_bi:
+        for b in rt_bi:
+            nm = str(get_key_val(b, "ngành hàng", "tên ngành hàng", "nhóm ngành hàng", default="")).strip()
+            if nm.lower() not in ("tổng", "tổng cộng", "total", "tổng siêu thị", ""):
+                raw_dt = parse_number(get_key_val(b, "dt quy đổi", "doanh thu quy đổi", "revenue_kfactor", "doanh thu", "revenue", default=0.0))
+                rt_total += raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
+
+    # 2. Mục tiêu ngày
+    lk_dt = 0.0
+    lk_tg = 0.0
+    for b in lk_bi:
+        nm = str(get_key_val(b, "ngành hàng", "tên ngành hàng", "nhóm ngành hàng", default="")).strip().lower()
+        if nm in ("tổng", "tổng cộng", "total", "tổng siêu thị"):
+            lk_dt = parse_number(get_key_val(b, "dt quy đổi", "doanh thu quy đổi", "doanh thu", default=0.0))
+            lk_tg = parse_number(get_key_val(b, "target", "target (qđ)", "mục tiêu", default=0.0))
+            break
+    if lk_tg <= 0:
+        lk_tg = 1500.0
+    days_in_month = (datetime(now.year, now.month + 1, 1) - datetime(now.year, now.month, 1)).days if now.month < 12 else 31
+    days_passed = days_in_month if now.day == 1 else now.day - 1
+    days_remaining = max(1, days_in_month - days_passed)
+    target_co_dinh = lk_tg / days_in_month
+    target_bu_tru = max(0.0, (lk_tg - lk_dt) / days_remaining)
+    target_today = target_co_dinh * 2 if now.weekday() in (5, 6) else max(target_co_dinh, target_bu_tru)
+    ht_today = (rt_total / target_today) if target_today > 0 else 0.0
+
+    # 3. Nhân viên realtime
+    staff_list = []
+    for row in rt_nv:
+        ten = str(get_key_val(row, "nhân viên", "tên nhân viên", "tên nv", "staff_name", default="")).strip()
+        if not ten or ten.lower() in ("tổng", "tổng cộng", "total"):
+            continue
+        ma = str(get_key_val(row, "mã nv", "ma_nv", "user", "userid", default="")).strip()
+        if not ma:
+            m = re.search(r"(\d{4,7})", ten)
+            if m:
+                ma = m.group(1)
+        raw_dt = parse_number(get_key_val(row, "doanh thu quy đổi", "dtqđ", "dt quy đổi", "revenue_kfactor", "doanh thu", default=0.0))
+        dt_nv = raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
+        sl_nv = parse_number(get_key_val(row, "số lượng", "sl", "quantity", default=0.0))
+        tg_nv = parse_number(get_key_val(row, "target", "target ngày", "mục tiêu", "mục tiêu ngày", default=0.0))
+        if tg_nv <= 0 and target_today > 0 and len(rt_nv) > 0:
+            tg_nv = target_today / max(1, len(rt_nv))
+        ht_nv = (dt_nv / tg_nv) if tg_nv > 0 else 0.0
+        staff_list.append({
+            "name": shorten_staff_name_user(ten, ma),
+            "full_name": ten,
+            "ma_nv": ma,
+            "sl": int(round(sl_nv)),
+            "dt": dt_nv,
+            "target": tg_nv,
+            "ht": ht_nv
+        })
+    staff_list.sort(key=lambda x: x["dt"], reverse=True)
+    zero_staff = [s for s in staff_list if s["dt"] <= 0]
+    neg_staff = [s for s in staff_list if s["dt"] < -0.5]
+
+    # 4. Ngành hàng thi đua sắp về đích (75% - 99% DK) và tụt sâu (<75%)
+    config_map = {}
+    for c in cfg_rows:
+        ten = get_key_val(c, "ngành hàng", "nhóm ngành hàng", default=None)
+        if ten:
+            config_map[str(ten).lower().strip()] = {
+                "phanLoai": parse_number(get_key_val(c, "phân loại", "loại", default=0.0)),
+                "isSL": parse_is_sl(get_key_val(c, "isSL", "issl", "đơn vị", "donvi", "loại chỉ tiêu", default=None))
+            }
+
+    near_target_td = []
+    lagging_td = []
+    for r in lk_td:
+        nganh = get_key_val(r, "maingroupname", "main group name", "nhóm ngành hàng", "nhóm ngành hàng chính", "programname", default=None)
+        if not nganh or str(nganh).strip().upper() == "N/A":
+            continue
+        nc = str(nganh).lower().strip()
+        c_obj = find_td_config(nc, config_map)
+        if config_map and (c_obj.get("phanLoai") not in [1.0, 2.0]):
+            continue
+        tg = parse_number(get_key_val(r, "target", "target (qđ)", "mục tiêu", "kế hoạch", default=0.0))
+        if tg <= 0:
+            continue
+        sl = parse_number(get_key_val(r, "số lượng", "quantity", "sl", default=0.0))
+        dt = max(
+            parse_number(get_key_val(r, "doanh thu quy đổi", "revenue_kfactor", default=0.0)),
+            parse_number(get_key_val(r, "doanh thu", "revenue", default=0.0))
+        )
+        comp_type = get_key_val(r, "competitiontype", "competitionType", "phân loại", "loại", default=None)
+        is_sl = determine_is_sl(comp_type, nc, sl=sl, dt=dt, tg=tg, config_obj=c_obj)
+        actual = sl if is_sl else dt
+        ht_dk = ((actual / days_passed) * days_in_month) / tg if days_passed > 0 else 0.0
+        con_lai = max(0.0, tg - actual)
+        mt_ngay = con_lai / days_remaining if days_remaining > 0 else 0.0
+        unit_txt = "SP" if is_sl else "Tr"
+        item = {
+            "name": shorten_name(nganh),
+            "unit_tag": "(SL)" if is_sl else "(DT)",
+            "ht_dk": ht_dk,
+            "mt_ngay": int(round(mt_ngay)) if mt_ngay >= 1 else (1 if mt_ngay > 0 else 0),
+            "unit": unit_txt,
+            "con_lai": int(round(con_lai))
+        }
+        if 0.75 <= ht_dk < 1.0:
+            near_target_td.append(item)
+        elif ht_dk < 0.75:
+            lagging_td.append(item)
+
+    near_target_td.sort(key=lambda x: x["ht_dk"], reverse=True)
+    lagging_td.sort(key=lambda x: x["ht_dk"])
+
+    return {
+        "now_str": now_str,
+        "rt_total": rt_total,
+        "target_today": target_today,
+        "ht_today": ht_today,
+        "missing_today": max(0.0, target_today - rt_total),
+        "top_staff": staff_list[:5],
+        "all_staff": staff_list,
+        "zero_staff": zero_staff,
+        "neg_cats": neg_cats,
+        "neg_staff": neg_staff,
+        "near_target_td": near_target_td[:5],
+        "lagging_td": lagging_td[:4]
+    }
+
+
+def build_dayso_flex():
+    """Thẻ ĐẨY SỐ: Lọc nhanh nhóm thi đua sát đích 75-99% + nhân sự cần kèm + cảnh báo đơn âm."""
+    snap = get_realtime_snapshot_for_ops()
+    body = []
+
+    if snap["neg_cats"] or snap["neg_staff"]:
+        alerts = [f"• Ngành {c['name']}: {fmt_num(c['dt'])} Tr" for c in snap["neg_cats"][:3]]
+        alerts += [f"• NV {s['name']}: {fmt_num(s['dt'])} Tr" for s in snap["neg_staff"][:3]]
+        body.append({
+            "type": "box", "layout": "vertical", "backgroundColor": "#FEF2F2", "borderColor": "#FCA5A5", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "xs",
+            "contents": [
+                {"type": "text", "text": "🚨 CẢNH BÁO DOANH THU ÂM / TRẢ HÀNG", "size": "xxs", "weight": "bold", "color": "#B91C1C"},
+                {"type": "text", "text": "\n".join(alerts), "size": "xs", "color": "#7F1D1D", "wrap": True, "margin": "xs"}
+            ]
+        })
+
+    if snap["near_target_td"]:
+        near_lines = [f"• {t['name']} {t['unit_tag']}: {t['ht_dk']*100:.0f}% DK → cần thêm ~{t['mt_ngay']} {t['unit']}/ngày" for t in snap["near_target_td"]]
+        body.append({
+            "type": "box", "layout": "vertical", "backgroundColor": "#FFFBEB", "borderColor": "#FDE68A", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": "🔥 NHÓM SÁT ĐÍCH (75%–99% DK — DỄ KÉO VỀ ĐÍCH NHẤT)", "size": "xxs", "weight": "bold", "color": "#B45309", "wrap": True},
+                {"type": "text", "text": "\n".join(near_lines), "size": "xs", "color": "#0F172A", "wrap": True, "margin": "xs"}
+            ]
+        })
+
+    if snap["lagging_td"]:
+        lag_lines = [f"• {t['name']} {t['unit_tag']}: {t['ht_dk']*100:.0f}% DK (cần {t['mt_ngay']} {t['unit']}/ngày)" for t in snap["lagging_td"]]
+        body.append({
+            "type": "box", "layout": "vertical", "backgroundColor": "#F8FAFC", "borderColor": "#CBD5E1", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": "⚠️ NHÓM ĐANG CHẬM NHẤT (<75% DK)", "size": "xxs", "weight": "bold", "color": "#DC2626"},
+                {"type": "text", "text": "\n".join(lag_lines), "size": "xs", "color": "#334155", "wrap": True, "margin": "xs"}
+            ]
+        })
+
+    if snap["zero_staff"]:
+        z_names = ", ".join(s["name"] for s in snap["zero_staff"][:10])
+        if len(snap["zero_staff"]) > 10:
+            z_names += f" (+{len(snap['zero_staff'])-10})"
+        body.append({
+            "type": "box", "layout": "vertical", "backgroundColor": "#EFF6FF", "borderColor": "#BFDBFE", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": f"👥 NHÂN SỰ CHƯA CÓ SỐ HÔM NAY ({len(snap['zero_staff'])})", "size": "xxs", "weight": "bold", "color": "#1D4ED8"},
+                {"type": "text", "text": z_names, "size": "xs", "color": "#1E3A8A", "wrap": True, "margin": "xs"}
+            ]
+        })
+
+    if not body:
+        body.append({"type": "text", "text": "🎉 Các nhóm thi đua và nhân sự đều đang giữ nhịp rất tốt!", "size": "xs", "color": "#15803D", "wrap": True})
+
+    return {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box", "layout": "vertical", "backgroundColor": "#DC2626", "paddingAll": "md",
+            "contents": [
+                {"type": "text", "text": "🎯 TRỌNG TÂM ĐẨY SỐ NGAY", "weight": "bold", "size": "md", "color": "#FFFFFF", "align": "center"},
+                {"type": "text", "text": f"🕒 {snap['now_str']} • DTQĐ: {fmt_num(snap['rt_total'])}/{fmt_num(snap['target_today'])} Tr ({snap['ht_today']*100:.0f}%)", "size": "xxs", "color": "#FEE2E2", "align": "center", "margin": "xs", "wrap": True}
+            ]
+        },
+        "body": {"type": "box", "layout": "vertical", "paddingAll": "md", "contents": body}
+    }
+
+
+def build_personal_kpi_flex(query_name):
+    """Thẻ KPI cá nhân hôm nay cho từng nhân viên (`kpi` hoặc `kpi [tên/mã]`)."""
+    snap = get_realtime_snapshot_for_ops()
+    q_norm = _norm_staff_str(query_name)
+    found = None
+    rank_idx = 0
+
+    for idx, s in enumerate(snap["all_staff"], start=1):
+        hay = _norm_staff_str(f"{s['name']} {s['full_name']} {s['ma_nv']}")
+        if q_norm and (q_norm in hay or any(tok in hay for tok in q_norm.split() if len(tok) >= 3)):
+            found = s
+            rank_idx = idx
+            break
+
+    if not found:
+        return {
+            "type": "bubble",
+            "size": "mega",
+            "header": {
+                "type": "box", "layout": "vertical", "backgroundColor": "#2563EB", "paddingAll": "md",
+                "contents": [
+                    {"type": "text", "text": "👤 TRA CỨU KPI CÁ NHÂN", "weight": "bold", "size": "md", "color": "#FFFFFF"}
+                ]
+            },
+            "body": {
+                "type": "box", "layout": "vertical", "paddingAll": "md",
+                "contents": [
+                    {"type": "text", "text": f"Chưa khớp được tên LINE '{query_name}' với bảng số hôm nay.\n\n👉 Bạn có thể gõ trực tiếp theo mã hoặc tên:\n• `kpi 156494`\n• `kpi Thảo`", "size": "xs", "color": "#334155", "wrap": True}
+                ]
+            }
+        }
+
+    missing = max(0.0, found["target"] - found["dt"])
+    ht_pct = found["ht"] * 100.0
+    status_txt = "🏆 Đã đạt mục tiêu ngày!" if missing <= 0 and found["target"] > 0 else f"🎯 Còn thiếu {fmt_num(missing)} Tr để về đích hôm nay"
+
+    return {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box", "layout": "vertical", "backgroundColor": "#16A34A" if ht_pct >= 100 else "#2563EB", "paddingAll": "md",
+            "contents": [
+                {"type": "text", "text": f"👤 KPI HÔM NAY: {found['name']}", "weight": "bold", "size": "md", "color": "#FFFFFF"},
+                {"type": "text", "text": f"🕒 {snap['now_str']} • Hạng #{rank_idx}/{len(snap['all_staff'])}", "size": "xxs", "color": "#DBEAFE", "margin": "xs"}
+            ]
+        },
+        "body": {
+            "type": "box", "layout": "vertical", "paddingAll": "md", "spacing": "sm",
+            "contents": [
+                {
+                    "type": "box", "layout": "horizontal", "spacing": "sm",
+                    "contents": [
+                        {
+                            "type": "box", "layout": "vertical", "flex": 1, "backgroundColor": "#EFF6FF", "cornerRadius": "md", "paddingAll": "sm",
+                            "contents": [
+                                {"type": "text", "text": "💰 DTQĐ Hôm nay", "size": "xxs", "color": "#1E40AF", "align": "center", "weight": "bold"},
+                                {"type": "text", "text": f"{fmt_num(found['dt'])} Tr", "size": "md", "color": "#0284C7", "align": "center", "weight": "bold"}
+                            ]
+                        },
+                        {
+                            "type": "box", "layout": "vertical", "flex": 1, "backgroundColor": "#F8FAFC", "cornerRadius": "md", "paddingAll": "sm",
+                            "contents": [
+                                {"type": "text", "text": "🎯 Mục tiêu ngày", "size": "xxs", "color": "#475569", "align": "center", "weight": "bold"},
+                                {"type": "text", "text": f"{fmt_num(found['target'])} Tr", "size": "md", "color": "#0F172A", "align": "center", "weight": "bold"}
+                            ]
+                        }
+                    ]
+                },
+                {"type": "text", "text": f"📦 Số lượng bán: {found['sl']} SP  •  Hoàn thành: {ht_pct:.0f}%", "size": "xs", "weight": "bold", "color": get_color_class(found['ht']), "align": "center"},
+                {"type": "text", "text": status_txt, "size": "xs", "color": "#334155", "align": "center", "wrap": True}
+            ]
+        }
+    }
+
+
+def build_chotca_flex(pending_summary=None):
+    """Thẻ CHỐT CA / CHỐT NGÀY tổng hợp 1 màn hình cả Doanh thu + Nhân sự + Vận hành."""
+    snap = get_realtime_snapshot_for_ops()
+    p = pending_summary or {}
+
+    top3_lines = [f"{['🥇','🥈','🥉'][i]} {s['name']}: {fmt_num(s['dt'])} Tr ({s['ht']*100:.0f}%)" for i, s in enumerate(snap["top_staff"][:3])]
+    ops_lines = [
+        f"• Checklist kho: {p.get('shift_done', 0)}/{p.get('shift_total', 0)} xong",
+        f"• Việc giao thêm: {p.get('adhoc_done', 0)}/{p.get('adhoc_total', 0)} lượt xong",
+        f"• Vệ sinh ca: {p.get('vs_done', 0)}/{p.get('vs_total', 0)} xong",
+        f"• Bàn giao ca chưa xử lý: {len(p.get('open_handovers', []))} mục"
+    ]
+
+    body = [
+        {
+            "type": "box", "layout": "horizontal", "spacing": "sm",
+            "contents": [
+                {
+                    "type": "box", "layout": "vertical", "flex": 1, "backgroundColor": "#0284C7", "cornerRadius": "md", "paddingAll": "sm",
+                    "contents": [
+                        {"type": "text", "text": "💰 DTQĐ Hôm nay", "size": "xxs", "color": "#E0F2FE", "align": "center"},
+                        {"type": "text", "text": f"{fmt_num(snap['rt_total'])} Tr", "size": "md", "color": "#FFFFFF", "align": "center", "weight": "bold"}
+                    ]
+                },
+                {
+                    "type": "box", "layout": "vertical", "flex": 1, "backgroundColor": "#16A34A" if snap['ht_today'] >= 1 else "#EA580C", "cornerRadius": "md", "paddingAll": "sm",
+                    "contents": [
+                        {"type": "text", "text": "📈 Tiến độ ngày", "size": "xxs", "color": "#FFFFFF", "align": "center"},
+                        {"type": "text", "text": f"{snap['ht_today']*100:.0f}% ({fmt_num(snap['target_today'])} Tr)", "size": "sm", "color": "#FFFFFF", "align": "center", "weight": "bold"}
+                    ]
+                }
+            ]
+        },
+        {
+            "type": "box", "layout": "vertical", "backgroundColor": "#FFFBEB", "borderColor": "#FDE68A", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": "🏆 TOP 3 NHÂN SỰ DẪN ĐẦU", "size": "xxs", "weight": "bold", "color": "#B45309"},
+                {"type": "text", "text": "\n".join(top3_lines) if top3_lines else "Chưa có phát sinh doanh thu.", "size": "xs", "color": "#0F172A", "wrap": True, "margin": "xs"},
+                {"type": "text", "text": f"• Nhân sự chưa có số: {len(snap['zero_staff'])} người", "size": "xxs", "color": "#DC2626", "margin": "xs"}
+            ]
+        },
+        {
+            "type": "box", "layout": "vertical", "backgroundColor": "#F8FAFC", "borderColor": "#CBD5E1", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
+            "contents": [
+                {"type": "text", "text": "📋 TIẾN ĐỘ VẬN HÀNH SIÊU THỊ", "size": "xxs", "weight": "bold", "color": "#0F766E"},
+                {"type": "text", "text": "\n".join(ops_lines), "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"}
+            ]
+        }
+    ]
+
+    return {
+        "type": "bubble",
+        "size": "mega",
+        "header": {
+            "type": "box", "layout": "vertical", "backgroundColor": "#0F766E", "paddingAll": "md",
+            "contents": [
+                {"type": "text", "text": "🏁 TỔNG KẾT CHỐT CA — ĐMX SAVICO", "weight": "bold", "size": "md", "color": "#FFFFFF", "align": "center"},
+                {"type": "text", "text": f"🕒 {snap['now_str']}", "size": "xxs", "color": "#CCFBF1", "align": "center", "margin": "xs"}
+            ]
+        },
+        "body": {"type": "box", "layout": "vertical", "paddingAll": "md", "contents": body}
+    }

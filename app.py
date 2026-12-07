@@ -1,4 +1,6 @@
 import os
+import hmac
+import hashlib
 import json
 import collections
 import math
@@ -56,14 +58,27 @@ from dmx_flex_messages import (
     build_help_commands_flex, build_realtime_messages,
     build_realtime_staff_detail_messages,
     build_custom_groups_messages,
+    get_realtime_snapshot_for_ops, build_dayso_flex,
+    build_personal_kpi_flex, build_chotca_flex,
     LINE_MAX_MESSAGES
 )
 from coupon_handler import (
     build_category_menu_flex, build_product_list_flex,
     claim_coupon_for_user, import_coupons_from_text,
     build_claimed_coupon_flex, clear_all_coupons,
-    resolve_product_name_by_key
+    resolve_product_name_by_key, return_coupon_to_warehouse,
+    build_coupon_search_flex, build_coupon_audit_flex,
+    get_coupons_flat_for_web
 )
+from ops_upgrade_handler import (
+    build_interactive_menu_flex, get_pending_summary,
+    build_pending_reminder_flex, add_handover_note,
+    get_open_handovers, resolve_handover, build_handover_flex,
+    add_store_issue, get_open_issues, resolve_store_issue,
+    build_issues_flex, add_store_note, get_store_notes,
+    build_store_notes_flex, build_bot_health_flex
+)
+from liff_webapp import render_liff_html
 
 # --- CẤU HÌNH ---
 CHANNEL_ACCESS_TOKEN = os.environ.get('CHANNEL_ACCESS_TOKEN')
@@ -73,6 +88,75 @@ CRON_SECRET_KEY = os.environ.get('CRON_SECRET_KEY')
 
 if not all([CHANNEL_ACCESS_TOKEN, CHANNEL_SECRET, ADMIN_USER_ID]):
     print("Cảnh báo: Thiếu biến môi trường quan trọng.")
+
+def is_admin_only(user_id):
+    """Kiểm tra đúng duy nhất tài khoản Chủ/Admin chính (ADMIN_USER_ID)."""
+    if not ADMIN_USER_ID:
+        return True
+    return str(user_id or '').strip() == str(ADMIN_USER_ID).strip()
+
+def is_manager_user(user_id):
+    """Kiểm tra quyền Quản lý/Admin cho các lệnh nhạy cảm (như xóa toàn bộ kho coupon)."""
+    if not ADMIN_USER_ID:
+        return True
+    uid = str(user_id or '').strip()
+    if uid == str(ADMIN_USER_ID).strip():
+        return True
+    extra = [x.strip() for x in (os.environ.get('MANAGER_USER_IDS') or '').split(',') if x.strip()]
+    return uid in extra
+
+def get_admin_webapp_token():
+    """Tạo mã khóa bảo mật riêng cho Mini Web-App từ CHANNEL_SECRET và ADMIN_USER_ID."""
+    secret = (os.environ.get('WEBAPP_SECRET') or CHANNEL_SECRET or 'dmx-savico-secret').encode('utf-8')
+    msg = f"dmx-admin-webapp:{ADMIN_USER_ID or 'owner'}".encode('utf-8')
+    return hmac.new(secret, msg, hashlib.sha256).hexdigest()[:24]
+
+def verify_admin_webapp_request():
+    """Xác thực quyền truy cập Mini Web-App & mọi API /api/liff/*."""
+    expected = get_admin_webapp_token()
+    provided = (
+        request.headers.get('X-Admin-Key')
+        or request.args.get('k')
+        or ''
+    ).strip()
+    if not provided and request.method == 'POST':
+        try:
+            body = request.get_json(silent=True) or {}
+            provided = str(body.get('k') or '').strip()
+        except Exception:
+            provided = ''
+    return bool(provided) and hmac.compare_digest(provided, expected)
+
+def resolve_admin_liff_url(group_id=None):
+    """Tạo đường dẫn Mini Web-App đã gắn sẵn mã khóa riêng của Admin."""
+    base = resolve_effective_liff_url(group_id)
+    if not base:
+        return ''
+    sep = '&' if '?' in base else '?'
+    return f"{base}{sep}k={get_admin_webapp_token()}"
+
+_RT_SNAP_CACHE = {'ts': 0.0, 'data': {}}
+
+def get_cached_rt_snapshot(ttl=45):
+    now_t = time.time()
+    if _RT_SNAP_CACHE['data'] and (now_t - _RT_SNAP_CACHE['ts']) < ttl:
+        return _RT_SNAP_CACHE['data']
+    try:
+        snap = get_realtime_snapshot_for_ops()
+        slim = {
+            'rt_total': snap.get('rt_total', 0.0),
+            'target_today': snap.get('target_today', 0.0),
+            'ht_today': snap.get('ht_today', 0.0),
+            'top_staff': snap.get('top_staff', []),
+            'zero_staff_count': len(snap.get('zero_staff', [])),
+            'near_target_td': snap.get('near_target_td', []),
+        }
+        _RT_SNAP_CACHE['data'] = slim
+        _RT_SNAP_CACHE['ts'] = now_t
+        return slim
+    except Exception as e:
+        print(f"[rt_snapshot warning] {e}")
+        return _RT_SNAP_CACHE['data'] or {}
 
 allowed_ids_cache = set()
 app = Flask(__name__)
@@ -701,6 +785,17 @@ def _resolve_liff_group_id(req_gid=None):
     )
 
 
+@app.before_request
+def _protect_admin_webapp_routes():
+    path = request.path or ''
+    if path == '/liff' or path.startswith('/api/liff/'):
+        if not verify_admin_webapp_request():
+            if path.startswith('/api/liff/'):
+                return jsonify({'ok': False, 'error': '🔒 Khu vực riêng của Quản lý.'}), 403
+            locked_html = """<!DOCTYPE html><html lang="vi"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"><title>Khu vực riêng</title></head><body style="font-family:sans-serif;background:#f1f5f9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px;"><div style="background:#fff;border-radius:14px;padding:24px;max-width:360px;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,0.08);"><div style="font-size:40px;">🔒</div><h2 style="margin:10px 0 8px;color:#0f172a;font-size:18px;">Khu vực riêng của Quản lý</h2><p style="color:#64748b;font-size:13px;line-height:1.5;margin:0;">Mini Web-App này đã được khóa riêng. Nếu bạn là Quản lý, vui lòng nhắn <b>app</b> vào khung chat riêng (1-1) với bot để lấy đường dẫn truy cập.</p></div></body></html>"""
+            return Response(locked_html, status=403, mimetype='text/html')
+
+
 @app.route('/api/liff/state', methods=['GET'])
 def api_liff_state():
     """Trả về toàn bộ trạng thái công việc, nhân sự, vệ sinh, ăn uống từ RAM Cache."""
@@ -761,7 +856,12 @@ def api_liff_state():
             'today_schedule': {
                 'employee': today_sched.get('employee_schedule', ''),
                 'pg': today_sched.get('pg_schedule', '')
-            }
+            },
+            'coupons': get_coupons_flat_for_web(),
+            'handovers': get_open_handovers(group_id),
+            'issues': get_open_issues(group_id),
+            'notes': get_store_notes(),
+            'rt_snapshot': get_cached_rt_snapshot(ttl=45)
         })
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)}), 500
@@ -871,534 +971,105 @@ def api_toggle_vesinh():
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
+@app.route('/api/liff/claim-coupon', methods=['POST'])
+def api_liff_claim_coupon():
+    try:
+        body = request.get_json(force=True) or {}
+        pk = str(body.get('pk') or '').strip()
+        user_name = str(body.get('user_name') or 'Nhân viên').strip()
+        prod_name = resolve_product_name_by_key(pk) or ''
+        ok, res, rem, cat = claim_coupon_for_user(prod_name, user_name, product_key=pk)
+        if ok:
+            return jsonify({'ok': True, 'code': res, 'remaining': rem, 'product_name': prod_name or 'Sản phẩm', 'category': cat})
+        return jsonify({'ok': False, 'error': res})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+@app.route('/api/liff/return-coupon', methods=['POST'])
+def api_liff_return_coupon():
+    try:
+        body = request.get_json(force=True) or {}
+        code = str(body.get('code') or '').strip()
+        user_name = str(body.get('user_name') or 'Nhân viên').strip()
+        ok, msg = return_coupon_to_warehouse(code, user_name, max_minutes=15)
+        return jsonify({'ok': ok, 'message': msg})
+    except Exception as e:
+        return jsonify({'ok': False, 'message': str(e)}), 500
+
+
+@app.route('/api/liff/add-handover', methods=['POST'])
+def api_liff_add_handover():
+    try:
+        body = request.get_json(force=True) or {}
+        group_id = _resolve_liff_group_id(body.get('group_id'))
+        content = str(body.get('content') or '').strip()
+        user_name = str(body.get('user_name') or 'Nhân viên').strip()
+        if not content:
+            return jsonify({'ok': False, 'error': 'Thiếu nội dung bàn giao.'}), 400
+        item_id = add_handover_note(group_id, user_name, content)
+        return jsonify({'ok': True, 'id': item_id})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+@app.route('/api/liff/resolve-handover', methods=['POST'])
+def api_liff_resolve_handover():
+    try:
+        body = request.get_json(force=True) or {}
+        ok, _ = resolve_handover(body.get('id'), body.get('user_name') or 'Nhân viên')
+        return jsonify({'ok': bool(ok)})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+@app.route('/api/liff/add-issue', methods=['POST'])
+def api_liff_add_issue():
+    try:
+        body = request.get_json(force=True) or {}
+        group_id = _resolve_liff_group_id(body.get('group_id'))
+        content = str(body.get('content') or '').strip()
+        user_name = str(body.get('user_name') or 'Nhân viên').strip()
+        if not content:
+            return jsonify({'ok': False, 'error': 'Thiếu nội dung lỗi.'}), 400
+        item_id = add_store_issue(group_id, user_name, content)
+        return jsonify({'ok': True, 'id': item_id})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+@app.route('/api/liff/resolve-issue', methods=['POST'])
+def api_liff_resolve_issue():
+    try:
+        body = request.get_json(force=True) or {}
+        ok, _ = resolve_store_issue(body.get('id'), body.get('user_name') or 'Nhân viên')
+        return jsonify({'ok': bool(ok)})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+@app.route('/api/liff/add-note', methods=['POST'])
+def api_liff_add_note():
+    try:
+        body = request.get_json(force=True) or {}
+        title = str(body.get('title') or '').strip()
+        content = str(body.get('content') or '').strip()
+        user_name = str(body.get('user_name') or 'Quản lý').strip()
+        if not title or not content:
+            return jsonify({'ok': False, 'error': 'Thiếu tiêu đề hoặc nội dung.'}), 400
+        add_store_note('CTKM', title, content, user_name)
+        return jsonify({'ok': True})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
 @app.route('/liff', methods=['GET'])
 def serve_liff_app():
-    """Giao diện Mini Web-App (LINE LIFF) chuẩn Mobile cho ĐMX Savico."""
+    """Giao diện Mini Web-App 5-Tab chuẩn Mobile cho ĐMX Savico."""
     liff_id = (os.environ.get('LIFF_ID') or '').strip()
     default_gid = _resolve_liff_group_id(request.args.get('group_id'))
+    return Response(render_liff_html(liff_id=liff_id, default_gid=default_gid, access_key=get_admin_webapp_token()), mimetype='text/html')
 
-    html = f"""<!DOCTYPE html>
-<html lang="vi">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>ĐMX Savico • Quản Lý & Giao Việc</title>
-  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
-  <style>
-    :root {{
-      --primary: #0284c7;
-      --green: #16a34a;
-      --green-bg: #f0fdf4;
-      --green-border: #bbf7d0;
-      --red: #dc2626;
-      --bg: #f1f5f9;
-      --card: #ffffff;
-      --text: #0f172a;
-      --muted: #64748b;
-      --border: #e2e8f0;
-    }}
-    * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
-    body {{ background: var(--bg); color: var(--text); padding-bottom: 80px; }}
-    .topbar {{
-      background: linear-gradient(135deg, #0284c7, #1e3a8a);
-      color: #fff; padding: 14px 16px; position: sticky; top: 0; z-index: 50;
-      box-shadow: 0 2px 10px rgba(0,0,0,0.12);
-    }}
-    .topbar-row {{ display: flex; justify-content: space-between; align-items: center; gap: 8px; }}
-    .topbar h1 {{ font-size: 16px; font-weight: 800; }}
-    .topbar-sub {{ font-size: 11px; color: #bae6fd; margin-top: 4px; display: flex; justify-content: space-between; }}
-    .user-pill {{
-      background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.3);
-      color: #fff; border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 600;
-    }}
-    .tabs {{
-      display: flex; background: #fff; border-bottom: 1px solid var(--border);
-      position: sticky; top: 61px; z-index: 40;
-    }}
-    .tab-btn {{
-      flex: 1; text-align: center; padding: 11px 4px; font-size: 12px; font-weight: 700;
-      color: var(--muted); border: none; background: none; border-bottom: 3px solid transparent; cursor: pointer;
-    }}
-    .tab-btn.active {{ color: var(--primary); border-bottom-color: var(--primary); background: #f8fafc; }}
-    .container {{ max-width: 600px; margin: 0 auto; padding: 12px; }}
-    .card {{
-      background: var(--card); border-radius: 12px; padding: 14px; margin-bottom: 12px;
-      border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.04);
-    }}
-    .card-title {{ font-size: 14px; font-weight: 800; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; }}
-    .badge {{
-      font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px;
-      background: #e0f2fe; color: #0369a1;
-    }}
-    .badge.green {{ background: #dcfce7; color: #15803d; }}
-    .progress-wrap {{ background: #e2e8f0; height: 8px; border-radius: 999px; overflow: hidden; margin: 8px 0 12px; }}
-    .progress-bar {{ background: var(--green); height: 100%; border-radius: 999px; transition: width 0.25s ease; }}
-    .task-item {{
-      display: flex; align-items: center; justify-content: space-between; gap: 10px;
-      padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
-      background: #f8fafc; margin-bottom: 8px;
-    }}
-    .task-item.done {{ background: var(--green-bg); border-color: var(--green-border); }}
-    .task-info {{ flex: 1; }}
-    .task-name {{ font-size: 13px; font-weight: 700; color: var(--text); }}
-    .task-item.done .task-name {{ text-decoration: line-through; color: var(--muted); }}
-    .task-meta {{ font-size: 11px; color: var(--red); font-weight: 600; margin-top: 2px; }}
-    .task-done-by {{ font-size: 11px; color: var(--green); font-weight: 700; margin-top: 2px; }}
-    .btn {{
-      border: none; border-radius: 8px; padding: 8px 12px; font-size: 12px; font-weight: 700;
-      cursor: pointer; white-space: nowrap;
-    }}
-    .btn-primary {{ background: var(--primary); color: #fff; }}
-    .btn-muted {{ background: #94a3b8; color: #fff; }}
-    .btn-danger {{ background: #fee2e2; color: #b91c1c; }}
-    .shift-switch {{ display: flex; gap: 6px; margin-bottom: 10px; }}
-    .shift-switch button {{
-      flex: 1; padding: 7px; border-radius: 8px; border: 1px solid var(--border);
-      background: #f8fafc; font-size: 12px; font-weight: 700; color: var(--muted); cursor: pointer;
-    }}
-    .shift-switch button.active {{ background: var(--primary); color: #fff; border-color: var(--primary); }}
-    .grid-2 {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }}
-    .chip-btn {{
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 7px 9px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff;
-      font-size: 11px; font-weight: 700; color: var(--text); cursor: pointer; text-align: left;
-    }}
-    .chip-btn.done {{ background: #dcfce7; border-color: #86efac; color: #15803d; }}
-    textarea, select {{
-      width: 100%; border: 1px solid #cbd5e1; border-radius: 8px; padding: 9px 11px;
-      font-size: 13px; margin-bottom: 8px; background: #fff;
-    }}
-    .group-pills {{ display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }}
-    .pill {{
-      padding: 5px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
-      border: 1px solid #cbd5e1; background: #f8fafc; cursor: pointer;
-    }}
-    .roster-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 6px; max-height: 220px; overflow-y: auto; padding: 4px 0; }}
-    .staff-chk {{
-      display: flex; align-items: center; gap: 6px; padding: 6px 8px;
-      border: 1px solid var(--border); border-radius: 8px; font-size: 11px; font-weight: 600; background: #f8fafc;
-    }}
-    .toast {{
-      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
-      background: #0f172a; color: #fff; padding: 9px 16px; border-radius: 999px;
-      font-size: 12px; font-weight: 700; display: none; z-index: 100;
-    }}
-    pre.sched-box {{
-      white-space: pre-wrap; font-size: 12px; line-height: 1.5; color: #334155;
-      background: #f8fafc; padding: 10px; border-radius: 8px; border: 1px solid var(--border);
-    }}
-  </style>
-</head>
-<body>
-  <div class="topbar">
-    <div class="topbar-row">
-      <h1>⚡ ĐMX SAVICO • MINI APP</h1>
-      <select id="userSelect" class="user-pill" onchange="saveCurrentUser(this.value)">
-        <option value="Nhân viên">👤 Chọn tên bạn...</option>
-      </select>
-    </div>
-    <div class="topbar-sub">
-      <span id="clockText">Đang tải dữ liệu...</span>
-      <span onclick="loadState()" style="cursor:pointer;text-decoration:underline;">🔄 Làm mới</span>
-    </div>
-  </div>
-
-  <div class="tabs">
-    <button class="tab-btn active" onclick="switchTab('work', this)">📋 Công Việc</button>
-    <button class="tab-btn" onclick="switchTab('assign', this)">➕ Giao Việc</button>
-    <button class="tab-btn" onclick="switchTab('ops', this)">🧹 Vệ Sinh & Ăn</button>
-    <button class="tab-btn" onclick="switchTab('sched', this)">📅 Lịch Làm</button>
-  </div>
-
-  <div class="container">
-    <div id="tab-work">
-      <div class="card">
-        <div class="shift-switch">
-          <button id="btn-shift-sang" onclick="changeShift('sang')">☀️ Ca Sáng</button>
-          <button id="btn-shift-chieu" onclick="changeShift('chieu')">🌙 Ca Chiều</button>
-          <button id="btn-shift-vs" onclick="changeShift('vs')">📸 Hình Ảnh 10h</button>
-        </div>
-        <div class="card-title">
-          <span>📦 Checklist Kho & Vận Hành</span>
-          <span id="shift-badge" class="badge">0/0</span>
-        </div>
-        <div class="progress-wrap"><div id="shift-progress" class="progress-bar" style="width:0%"></div></div>
-        <div id="shift-tasks-list"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>📌 Công Việc Giao Thêm Hôm Nay</span>
-          <span id="adhoc-badge" class="badge">0/0</span>
-        </div>
-        <div class="progress-wrap"><div id="adhoc-progress" class="progress-bar" style="width:0%"></div></div>
-        <div id="adhoc-tasks-list"></div>
-      </div>
-    </div>
-
-    <div id="tab-assign" style="display:none;">
-      <div class="card">
-        <div class="card-title"><span>🚀 Giao Việc Nhanh (Không cần nhớ cú pháp)</span></div>
-        <label style="font-size:12px;font-weight:700;color:var(--muted);display:block;margin-bottom:4px;">
-          1. Nhập nội dung công việc (mỗi dòng 1 việc):
-        </label>
-        <textarea id="assignTaskInput" rows="3" placeholder="Ví dụ:&#10;Thay bảng giá khuyến mãi Tivi&#10;Dọn vệ sinh kho tầng 2"></textarea>
-
-        <label style="font-size:12px;font-weight:700;color:var(--muted);display:block;margin:6px 0;">
-          2. Chọn nhanh nhóm hoặc tick chọn từng người:
-        </label>
-        <div class="group-pills">
-          <span class="pill" onclick="selectRosterGroup('ALL')">👥 @All (Cả ST)</span>
-          <span class="pill" onclick="selectRosterGroup('NV')">👨‍💼 @NV</span>
-          <span class="pill" onclick="selectRosterGroup('PG')">👩‍💼 @PG</span>
-          <span class="pill" onclick="selectRosterGroup('QL+TC')">⭐ @QL+TC</span>
-          <span class="pill" onclick="selectRosterGroup('NONE')">✖ Bỏ chọn</span>
-        </div>
-        <div id="rosterCheckboxes" class="roster-grid"></div>
-
-        <div style="display:flex;gap:8px;margin-top:12px;">
-          <button class="btn btn-primary" style="flex:2;padding:11px;" onclick="submitAssignTask()">🚀 Giao Việc Ngay</button>
-          <button class="btn btn-danger" style="flex:1;padding:11px;" onclick="cancelLatestTask()">🗑 Hủy việc cuối</button>
-        </div>
-      </div>
-    </div>
-
-    <div id="tab-ops" style="display:none;">
-      <div class="card">
-        <div class="card-title">
-          <span id="vesinh-title">🧹 Phân Công Vệ Sinh</span>
-          <span id="vesinh-badge" class="badge">0/0</span>
-        </div>
-        <div id="vesinh-list"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span id="meal-title">🍱 Điểm Danh Ăn Ca</span>
-          <span id="meal-badge" class="badge">0/0</span>
-        </div>
-        <div id="meal-list" class="grid-2"></div>
-      </div>
-    </div>
-
-    <div id="tab-sched" style="display:none;">
-      <div class="card">
-        <div class="card-title"><span>👨‍💼 Lịch Nhân Viên Hôm Nay</span></div>
-        <pre id="sched-nv" class="sched-box">Đang tải...</pre>
-      </div>
-      <div class="card">
-        <div class="card-title"><span>👩‍💼 Lịch PG Hôm Nay</span></div>
-        <pre id="sched-pg" class="sched-box">Đang tải...</pre>
-      </div>
-    </div>
-  </div>
-
-  <div id="toast" class="toast"></div>
-
-  <script>
-    const LIFF_ID = "{liff_id}";
-    const urlParams = new URLSearchParams(window.location.search);
-    const GROUP_ID = urlParams.get('group_id') || "{default_gid}";
-    let currentShift = "";
-
-    function showToast(msg) {{
-      const el = document.getElementById('toast');
-      el.textContent = msg;
-      el.style.display = 'block';
-      setTimeout(() => {{ el.style.display = 'none'; }}, 2400);
-    }}
-
-    function getCurrentUser() {{
-      return localStorage.getItem('dmx_user_name') || document.getElementById('userSelect').value || 'Nhân viên';
-    }}
-
-    function saveCurrentUser(val) {{
-      if (val) localStorage.setItem('dmx_user_name', val);
-    }}
-
-    function switchTab(tab, btn) {{
-      ['work', 'assign', 'ops', 'sched'].forEach(t => {{
-        document.getElementById('tab-' + t).style.display = (t === tab) ? 'block' : 'none';
-      }});
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      if (btn) btn.classList.add('active');
-    }}
-
-    function changeShift(s) {{
-      currentShift = s;
-      loadState();
-    }}
-
-    async function initLiffIfAvailable() {{
-      if (!LIFF_ID) return;
-      try {{
-        await liff.init({{ liffId: LIFF_ID }});
-        if (liff.isLoggedIn()) {{
-          const prof = await liff.getProfile();
-          if (prof && prof.displayName) saveCurrentUser(prof.displayName);
-        }}
-      }} catch (e) {{}}
-    }}
-
-    async function loadState() {{
-      try {{
-        const qs = new URLSearchParams({{ group_id: GROUP_ID }});
-        if (currentShift) qs.set('shift', currentShift);
-        const res = await fetch('/api/liff/state?' + qs.toString());
-        const data = await res.json();
-        if (!data.ok) return;
-        currentShift = data.current_shift;
-        renderAll(data);
-      }} catch (e) {{}}
-    }}
-
-    function renderAll(data) {{
-      document.getElementById('clockText').textContent = data.day_of_week + ' • ' + data.now_str;
-      ['sang', 'chieu', 'vs'].forEach(s => {{
-        const b = document.getElementById('btn-shift-' + s);
-        if (b) b.classList.toggle('active', s === data.current_shift);
-      }});
-
-      const allStaff = [];
-      ['NV', 'PG', 'QL+TC'].forEach(g => {{
-        (data.roster[g] || []).forEach(n => {{ if (!allStaff.includes(n)) allStaff.push(n); }});
-      }});
-      const sel = document.getElementById('userSelect');
-      const savedUser = localStorage.getItem('dmx_user_name');
-      if (sel.options.length <= 1 && allStaff.length > 0) {{
-        allStaff.forEach(n => {{
-          const opt = document.createElement('option');
-          opt.value = n; opt.textContent = '👤 ' + n;
-          sel.appendChild(opt);
-        }});
-        if (savedUser) sel.value = savedUser;
-      }}
-
-      const stList = document.getElementById('shift-tasks-list');
-      stList.innerHTML = '';
-      let stDone = 0;
-      (data.shift_tasks || []).forEach(t => {{
-        const isDone = t.status === 'complete';
-        if (isDone) stDone++;
-        const div = document.createElement('div');
-        div.className = 'task-item' + (isDone ? ' done' : '');
-        div.innerHTML = `
-          <div class="task-info">
-            <div class="task-name">${{isDone ? '✅' : t.icon}} ${{t.name}}</div>
-            <div class="task-meta">⏰ Hạn: ${{t.time}}</div>
-            ${{isDone && t.user_name ? `<div class="task-done-by">✓ ${{t.user_name}}</div>` : ''}}
-          </div>
-          <button class="btn ${{isDone ? 'btn-muted' : 'btn-primary'}}"
-            ${{isDone ? 'disabled style="opacity:0.75;cursor:default;"' : `onclick="toggleShiftTask('${{t.id}}', 'complete')"`}}>
-            ${{isDone ? '✓ Đã xong' : 'Hoàn tất'}}
-          </button>
-        `;
-        stList.appendChild(div);
-      }});
-      const stTotal = (data.shift_tasks || []).length;
-      const stPct = stTotal ? Math.round((stDone / stTotal) * 100) : 0;
-      document.getElementById('shift-badge').textContent = `${{stDone}}/${{stTotal}} (${{stPct}}%)`;
-      document.getElementById('shift-progress').style.width = stPct + '%';
-
-      const adhocWrap = document.getElementById('adhoc-tasks-list');
-      adhocWrap.innerHTML = '';
-      const rawAdhoc = data.adhoc_tasks || [];
-      let adDone = 0;
-      rawAdhoc.forEach(r => {{ if (r.status === 'complete') adDone++; }});
-      const adTotal = rawAdhoc.length;
-      const adPct = adTotal ? Math.round((adDone / adTotal) * 100) : 0;
-      document.getElementById('adhoc-badge').textContent = `${{adDone}}/${{adTotal}} (${{adPct}}%)`;
-      document.getElementById('adhoc-progress').style.width = adPct + '%';
-
-      if (rawAdhoc.length === 0) {{
-        adhocWrap.innerHTML = '<div style="font-size:12px;color:var(--muted);text-align:center;padding:12px;">Hôm nay chưa có công việc giao thêm nào.</div>';
-      }} else {{
-        const groups = [];
-        const map = {{}};
-        rawAdhoc.forEach(r => {{
-          const key = r.task_name;
-          if (!(key in map)) {{
-            map[key] = groups.length;
-            groups.push({{ title: r.task_name, created_at: r.created_at, items: [] }});
-          }}
-          groups[map[key]].items.push(r);
-        }});
-        groups.forEach((g, idx) => {{
-          const gDone = g.items.filter(i => i.status === 'complete').length;
-          const box = document.createElement('div');
-          box.className = 'task-item' + (gDone === g.items.length ? ' done' : '');
-          box.style.flexDirection = 'column';
-          box.style.alignItems = 'stretch';
-          let chipsHtml = '<div class="grid-2">';
-          g.items.forEach(item => {{
-            const comp = item.status === 'complete';
-            const timeLabel = comp && item.completed_at ? ` • ${{item.completed_at}}` : '';
-            chipsHtml += `
-              <button class="chip-btn ${{comp ? 'done' : ''}}" ${{comp ? 'disabled style="cursor:default;"' : `onclick="toggleAdhocTask('${{item.task_id}}', 'complete')"`}}>
-                <span>${{comp ? '✓' : '⏳'}} ${{item.assignee}}${{timeLabel}}</span>
-              </button>
-            `;
-          }});
-          chipsHtml += '</div>';
-          box.innerHTML = `
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <div class="task-name">${{idx + 1}}. ${{g.title}}</div>
-              <span class="badge ${{gDone === g.items.length ? 'green' : ''}}">${{gDone}}/${{g.items.length}}</span>
-            </div>
-            <div style="font-size:11px;color:var(--muted);margin-top:2px;">🕒 Giao lúc: ${{g.created_at || '--:--'}} (Chạm tên để đánh dấu Hoàn tất)</div>
-            ${{chipsHtml}}
-          `;
-          adhocWrap.appendChild(box);
-        }});
-      }}
-
-      const rBox = document.getElementById('rosterCheckboxes');
-      if (rBox.children.length === 0 && allStaff.length > 0) {{
-        ['NV', 'PG', 'QL+TC'].forEach(grp => {{
-          (data.roster[grp] || []).forEach(nm => {{
-            const lbl = document.createElement('label');
-            lbl.className = 'staff-chk';
-            lbl.innerHTML = `<input type="checkbox" class="chk-staff" data-group="${{grp}}" value="${{nm}}" /> <span>[${{grp}}] ${{nm}}</span>`;
-            rBox.appendChild(lbl);
-          }});
-        }});
-      }}
-
-      const vsWrap = document.getElementById('vesinh-list');
-      vsWrap.innerHTML = '';
-      const vsList = data.vesinh_list || [];
-      let vsDone = 0;
-      vsList.forEach(v => {{
-        const isDone = v.status === 'done';
-        if (isDone) vsDone++;
-        const nextSt = isDone ? 'waiting' : 'done';
-        const d = document.createElement('div');
-        d.className = 'task-item' + (isDone ? ' done' : '');
-        d.innerHTML = `
-          <div class="task-info">
-            <div class="task-name">[${{v.type}}] ${{v.name}}</div>
-            <div style="font-size:11px;color:var(--muted);margin-top:2px;">📍 ${{v.zone}}</div>
-            ${{isDone ? `<div class="task-done-by">✅ Xong lúc ${{v.time_clicked}}</div>` : ''}}
-          </div>
-          <button class="btn ${{isDone ? 'btn-muted' : 'btn-primary'}}"
-            ${{isDone ? 'disabled style="opacity:0.75;cursor:default;"' : `onclick="toggleVesinh('${{data.vesinh_session}}', '${{v.name}}', 'done')"`}}>
-            ${{isDone ? '✓ Đã xong' : 'Hoàn tất'}}
-          </button>
-        `;
-        vsWrap.appendChild(d);
-      }});
-      document.getElementById('vesinh-badge').textContent = `${{vsDone}}/${{vsList.length}}`;
-
-      const mealWrap = document.getElementById('meal-list');
-      mealWrap.innerHTML = '';
-      const mList = data.meal_list || [];
-      let mDone = 0;
-      mList.forEach(m => {{
-        const isDone = m.status === 'done';
-        if (isDone) mDone++;
-        const nextSt = isDone ? 'waiting' : 'done';
-        const btn = document.createElement('button');
-        btn.className = 'chip-btn' + (isDone ? ' done' : '');
-        if (isDone) {{ btn.disabled = true; btn.style.cursor = 'default'; }} else {{ btn.onclick = () => toggleMeal(data.meal_session, m.name, 'done'); }}
-        btn.innerHTML = `<span>${{isDone ? '🟢' : '🍲'}} ${{m.name}}</span><span>${{m.time_clicked || ''}}</span>`;
-        mealWrap.appendChild(btn);
-      }});
-      document.getElementById('meal-badge').textContent = `${{mDone}}/${{mList.length}}`;
-
-      document.getElementById('sched-nv').textContent = (data.today_schedule && data.today_schedule.employee) || 'Chưa có dữ liệu';
-      document.getElementById('sched-pg').textContent = (data.today_schedule && data.today_schedule.pg) || 'Chưa có dữ liệu';
-    }}
-
-    async function toggleShiftTask(taskId, targetStatus) {{
-      await fetch('/api/liff/toggle-shift-task', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ group_id: GROUP_ID, task_id: taskId, shift: currentShift, target_status: targetStatus, user_name: getCurrentUser() }})
-      }});
-      showToast(targetStatus === 'complete' ? '✅ Đã đánh dấu hoàn tất!' : '↩️ Đã hoàn tác!');
-      loadState();
-    }}
-
-    async function toggleAdhocTask(taskId, targetStatus) {{
-      await fetch('/api/liff/toggle-adhoc-task', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ group_id: GROUP_ID, task_id: taskId, target_status: targetStatus, user_name: getCurrentUser() }})
-      }});
-      showToast(targetStatus === 'complete' ? '✅ Đã hoàn tất công việc!' : '↩️ Đã hoàn tác!');
-      loadState();
-    }}
-
-    function selectRosterGroup(grp) {{
-      document.querySelectorAll('.chk-staff').forEach(chk => {{
-        if (grp === 'ALL') chk.checked = true;
-        else if (grp === 'NONE') chk.checked = false;
-        else chk.checked = (chk.getAttribute('data-group') === grp);
-      }});
-    }}
-
-    async function submitAssignTask() {{
-      const title = document.getElementById('assignTaskInput').value.trim();
-      const selected = Array.from(document.querySelectorAll('.chk-staff:checked')).map(c => c.value);
-      if (!title) {{ showToast('⚠️ Vui lòng nhập nội dung việc!'); return; }}
-      if (selected.length === 0) {{ showToast('⚠️ Vui lòng chọn người nhận việc!'); return; }}
-
-      const res = await fetch('/api/liff/assign-task', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ group_id: GROUP_ID, task_title: title, assignees: selected }})
-      }});
-      const out = await res.json();
-      if (out.ok) {{
-        document.getElementById('assignTaskInput').value = '';
-        showToast(`🚀 Đã giao việc thành công (${{out.count}} mục)!`);
-        switchTab('work', document.querySelectorAll('.tab-btn')[0]);
-        loadState();
-      }} else {{
-        showToast('❌ ' + (out.error || 'Lỗi giao việc'));
-      }}
-    }}
-
-    async function cancelLatestTask() {{
-      const res = await fetch('/api/liff/cancel-latest-task', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ group_id: GROUP_ID }})
-      }});
-      const out = await res.json();
-      if (out.ok) {{
-        showToast(`🗑 Đã hủy nhóm việc (${{out.removed}} mục)!`);
-        loadState();
-      }} else {{
-        showToast('⚠️ ' + (out.error || 'Không có việc để hủy'));
-      }}
-    }}
-
-    async function toggleMeal(session, name, targetStatus) {{
-      await fetch('/api/liff/toggle-meal', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ group_id: GROUP_ID, session: session, name: name, user_name: getCurrentUser(), target_status: targetStatus }})
-      }});
-      showToast('🍱 Đã cập nhật điểm danh ăn!');
-      loadState();
-    }}
-
-    async function toggleVesinh(session, name, targetStatus) {{
-      await fetch('/api/liff/toggle-vesinh', {{
-        method: 'POST',
-        headers: {{ 'Content-Type': 'application/json' }},
-        body: JSON.stringify({{ group_id: GROUP_ID, session: session, name: name, user_name: getCurrentUser(), target_status: targetStatus }})
-      }});
-      showToast('🧹 Đã cập nhật vệ sinh!');
-      loadState();
-    }}
-
-    initLiffIfAvailable().then(loadState);
-  </script>
-</body>
-</html>"""
-    return Response(html, mimetype='text/html')
 
 # --- XỬ LÝ SỰ KIỆN POSTBACK ---
 
@@ -1652,6 +1323,104 @@ def handle_postback(event):
             reply_with_auto_shift(event.reply_token, messages_to_send, group_id=event_group_id)
         else:
             reply_with_auto_shift(event.reply_token, TextSendMessage(text=f"⚠️ {res}"), group_id=event_group_id)
+        return
+
+    # 2.10. Trả lại mã coupon về kho trong 15 phút
+    if action == 'return_coupon':
+        code = data.get('code')
+        user_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+        ok, msg = return_coupon_to_warehouse(code, user_name, max_minutes=15)
+        reply_with_auto_shift(event.reply_token, TextSendMessage(text=msg), group_id=event_group_id)
+        return
+
+    # 2.11. Xử lý Bàn giao ca & Báo lỗi quầy kệ
+    if action == 'resolve_handover':
+        item_id = data.get('id')
+        user_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        ok, _ = resolve_handover(item_id, user_name)
+        if ok == 'already':
+            return
+        flex = build_handover_flex(gid)
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📝 Sổ bàn giao ca (Đã cập nhật)", contents=flex), group_id=event_group_id)
+        return
+
+    if action == 'resolve_issue':
+        item_id = data.get('id')
+        user_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        ok, _ = resolve_store_issue(item_id, user_name)
+        if ok == 'already':
+            return
+        flex = build_issues_flex(gid)
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🛠️ Sổ báo lỗi quầy kệ (Đã cập nhật)", contents=flex), group_id=event_group_id)
+        return
+
+    # 2.12. Nút bấm điều khiển nhanh từ Menu 1 chạm (`m`) & chân thẻ báo cáo
+    if action == 'quick_cmd':
+        cmd = str(data.get('cmd') or '').strip().upper()
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        try:
+            if cmd == 'RT1':
+                rt_msgs, _ = build_realtime_messages(max_messages=LINE_MAX_MESSAGES)
+                if rt_msgs:
+                    reply_with_auto_shift(event.reply_token, [FlexSendMessage(alt_text=m["alt_text"], contents=m["contents"]) for m in rt_msgs][:LINE_MAX_MESSAGES], group_id=event_group_id)
+                else:
+                    reply_with_auto_shift(event.reply_token, TextSendMessage(text="⚠️ Chưa có dữ liệu realtime hôm nay."), group_id=event_group_id)
+            elif cmd == 'LK1':
+                flex_msg = build_luyke_flex()
+                if isinstance(flex_msg, list):
+                    reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📊 BÁO CÁO LŨY KẾ", contents={"type": "carousel", "contents": flex_msg}), group_id=event_group_id)
+                else:
+                    reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📊 BÁO CÁO LŨY KẾ", contents=flex_msg), group_id=event_group_id)
+            elif cmd == 'RTNV':
+                nv_msgs, _ = build_realtime_staff_detail_messages(max_messages=LINE_MAX_MESSAGES)
+                if nv_msgs:
+                    reply_with_auto_shift(event.reply_token, [FlexSendMessage(alt_text=m["alt_text"], contents=m["contents"]) for m in nv_msgs][:LINE_MAX_MESSAGES], group_id=event_group_id)
+                else:
+                    reply_with_auto_shift(event.reply_token, TextSendMessage(text="⚠️ Hôm nay chưa có nhân viên nào phát sinh doanh thu."), group_id=event_group_id)
+            elif cmd == 'DAYSO':
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🎯 Trọng tâm đẩy số ngay", contents=build_dayso_flex()), group_id=event_group_id)
+            elif cmd == 'CHOTCA':
+                p_sum = get_pending_summary(gid)
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🏁 Tổng kết chốt ca", contents=build_chotca_flex(p_sum)), group_id=event_group_id)
+            elif cmd == 'NHACVIEC':
+                liff_u = resolve_admin_liff_url(gid) if (is_admin_only(user_id) and not event_group_id) else None
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🔔 Tổng hợp việc còn tồn", contents=build_pending_reminder_flex(gid, liff_url=liff_u)), group_id=event_group_id)
+            elif cmd == 'BANGIAO':
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📝 Sổ bàn giao ca", contents=build_handover_flex(gid)), group_id=event_group_id)
+            elif cmd == 'BAOLOI':
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🛠️ Sổ báo lỗi quầy kệ", contents=build_issues_flex(gid)), group_id=event_group_id)
+            elif cmd == 'KHO':
+                tz_vn = pytz.timezone('Asia/Ho_Chi_Minh')
+                sh = 'sang' if datetime.now(tz_vn).hour < 15 else 'chieu'
+                initialize_daily_tasks(gid, sh)
+                fc = generate_combined_work_flex(gid, sh)
+                if fc:
+                    reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text=f"📋 Checklist ca {sh}", contents=fc), group_id=event_group_id)
+            elif cmd == 'VESINH':
+                vs_sess = get_current_vesinh_session()
+                fc = generate_vesinh_flex(gid, vs_sess)
+                if fc:
+                    reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🧹 Phân công vệ sinh", contents=fc), group_id=event_group_id)
+            elif cmd == 'AN':
+                tz_vn = pytz.timezone('Asia/Ho_Chi_Minh')
+                ms = 'ansang' if datetime.now(tz_vn).hour < 15 else 'anchieu'
+                fc = generate_meal_flex(gid, ms)
+                if fc:
+                    reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🍱 Điểm danh ăn ca", contents=fc), group_id=event_group_id)
+            elif cmd == 'NV':
+                msg = send_daily_schedule('employee', return_msg_only=True)
+                if msg:
+                    reply_with_auto_shift(event.reply_token, msg, group_id=event_group_id)
+            elif cmd == 'KPI':
+                u_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="👤 KPI cá nhân hôm nay", contents=build_personal_kpi_flex(u_name)), group_id=event_group_id)
+            elif cmd == 'CTKM':
+                reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📢 Tra cứu nhanh CTKM", contents=build_store_notes_flex()), group_id=event_group_id)
+        except Exception as e:
+            print(f"Lỗi quick_cmd {cmd}: {e}")
+            reply_with_auto_shift(event.reply_token, TextSendMessage(text=f"⚠️ Không thể thực hiện thao tác {cmd}: {e}"), group_id=event_group_id)
         return
 
     # 3. Check-in Ăn Sáng/Chiều
@@ -1914,11 +1683,30 @@ def handle_message(event):
         reply_with_auto_shift(event.reply_token, TextSendMessage(text=reply), group_id=event_group_id)
         return
 
-    # Lệnh xóa toàn bộ mã giảm giá
+    # Lệnh xóa toàn bộ mã giảm giá (Khóa quyền Quản lý để tránh xóa nhầm)
     if user_msg_upper in ['XOA GVGS', 'XÓA GVGS', 'CLEAR GVGS', 'RESET GVGS', 'XOA COUPON', 'XÓA COUPON']:
+        if not is_manager_user(user_id):
+            reply_with_auto_shift(event.reply_token, TextSendMessage(text="🔒 Chỉ tài khoản Quản lý mới có quyền xóa toàn bộ kho mã giảm giá (GVGS)."), group_id=event_group_id)
+            return
         success, msg = clear_all_coupons()
         reply_with_auto_shift(event.reply_token, TextSendMessage(text=msg), group_id=event_group_id)
         return
+
+    # Kiểm soát kho Coupon cho quản lý (`CHECK GVGS` / `LICH SU GVGS`)
+    if user_msg_upper in ['CHECK GVGS', 'LICH SU GVGS', 'LỊCH SỬ GVGS', 'AI LAY MA', 'AI LẤY MÃ', 'TON KHO GVGS']:
+        flex = build_coupon_audit_flex()
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📊 Kiểm soát kho Coupon (GVGS)", contents=flex), group_id=event_group_id)
+        return
+
+    # Tìm mã GVGS nhanh 1 bước (`gvgs lg`, `gvgs tivi 55`, `mã samsung`)
+    if (user_msg_upper.startswith(('GVGS ', 'COUPON ', 'MÃ ', 'MA '))
+            and len(user_message.split(None, 1)) == 2
+            and not user_msg_upper.startswith(('MÃ GIẢM GIÁ', 'MA GIAM GIA'))):
+        kw = user_message.split(None, 1)[1].strip()
+        if kw:
+            flex = build_coupon_search_flex(kw)
+            reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text=f"🔍 Tìm mã GVGS: {kw}", contents=flex), group_id=event_group_id)
+            return
 
     # 0d. Lệnh xem và nhận phiếu giảm giá (GVGS)
     if user_msg_upper in ['GVGS', 'COUPON', 'MA GIAM GIA', 'MÃ GIẢM GIÁ', 'GIAM GIA', 'GIẢM GIÁ']:
@@ -1928,9 +1716,91 @@ def handle_message(event):
         ), group_id=event_group_id)
         return
 
-    # 0e. Lệnh mở nhanh Giao diện Web App (LINE LIFF — Mục 15)
+    # 0d2. Bảng Điều Khiển Nút Bấm 1 Chạm (`m`, `menu`, `menu bot`)
+    if user_msg_upper in ['M', 'MENU', 'MENU BOT', '#MENU']:
+        liff_u = resolve_admin_liff_url(os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID) if (is_admin_only(user_id) and not event_group_id) else None
+        flex = build_interactive_menu_flex(liff_url=liff_u)
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="⚡ Bảng Điều Khiển ĐMX Savico", contents=flex), group_id=event_group_id)
+        return
+
+    # 0d3. Đẩy số, Chốt ca, KPI cá nhân, Nhắc việc tồn, Bàn giao ca, Báo lỗi quầy, CTKM, Check Bot
+    if user_msg_upper in ['ĐẨY SỐ', 'DAY SO', 'DAYSO', 'THIDUA', 'THI ĐUA GẤP']:
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🎯 Trọng tâm đẩy số ngay", contents=build_dayso_flex()), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['CHỐT CA', 'CHOT CA', 'CHOTCA', 'CHỐT NGÀY', 'CHOT NGAY', 'TỔNG KẾT CA', 'TONG KET CA']:
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        p_sum = get_pending_summary(gid)
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🏁 Tổng kết chốt ca", contents=build_chotca_flex(p_sum)), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['KPI', 'SỐ CỦA TÔI', 'SO CUA TOI', 'TOI', 'TÔI'] or user_msg_upper.startswith('KPI '):
+        q_name = user_message[4:].strip() if user_msg_upper.startswith('KPI ') else get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text=f"👤 KPI cá nhân: {q_name}", contents=build_personal_kpi_flex(q_name)), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['NHẮC VIỆC', 'NHAC VIEC', 'NHACVIEC', 'ĐÔN ĐỐC', 'DON DOC', 'AI CHƯA XONG', 'AI CHUA XONG', 'CÒN AI', 'CON AI']:
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        liff_u = resolve_admin_liff_url(gid) if (is_admin_only(user_id) and not event_group_id) else None
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🔔 Tổng hợp việc còn tồn", contents=build_pending_reminder_flex(gid, liff_url=liff_u)), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['BG', 'BÀN GIAO', 'BAN GIAO', 'BANGIAO'] or user_msg_upper.startswith(('BG ', 'BÀN GIAO ', 'BAN GIAO ')):
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        content_bg = re.sub(r'^(?:BG|BÀN\s+GIAO|BAN\s+GIAO)\s*:?', '', user_message, flags=re.IGNORECASE).strip()
+        if content_bg:
+            u_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+            add_handover_note(gid, u_name, content_bg)
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📝 Sổ bàn giao ca", contents=build_handover_flex(gid)), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['BÁO LỖI', 'BAO LOI', 'BAOLOI', 'LỖI QUẦY', 'LOI QUAY'] or user_msg_upper.startswith(('BÁO LỖI ', 'BAO LOI ')):
+        gid = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
+        content_err = re.sub(r'^(?:BÁO\s+LỖI|BAO\s+LOI)\s*:?', '', user_message, flags=re.IGNORECASE).strip()
+        if content_err:
+            u_name = get_cached_user_display_name(event_group_id, user_id, fallback="Nhân viên")
+            add_store_issue(gid, u_name, content_err)
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🛠️ Sổ báo lỗi quầy kệ", contents=build_issues_flex(gid)), group_id=event_group_id)
+        return
+
+    if user_msg_upper.startswith(('THEM CTKM ', 'THÊM CTKM ')):
+        raw_note = re.sub(r'^(?:THEM|THÊM)\s+CTKM\s*:?', '', user_message, flags=re.IGNORECASE).strip()
+        if '|' in raw_note:
+            t_part, c_part = raw_note.split('|', 1)
+            u_name = get_cached_user_display_name(event_group_id, user_id, fallback="Quản lý")
+            add_store_note('CTKM', t_part.strip(), c_part.strip(), u_name)
+            reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📢 Đã lưu CTKM", contents=build_store_notes_flex()), group_id=event_group_id)
+        else:
+            reply_with_auto_shift(event.reply_token, TextSendMessage(text="⚠️ Cú pháp: `THEM CTKM Tiêu đề | Nội dung chi tiết`"), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['CTKM', 'KHUYẾN MÃI', 'KHUYEN MAI', 'TRẢ GÓP', 'TRA GOP', 'BẢO HÀNH', 'BAO HANH']:
+        kw_note = None if user_msg_upper in ('CTKM', 'KHUYẾN MÃI', 'KHUYEN MAI') else user_message
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="📢 Tra cứu nhanh CTKM", contents=build_store_notes_flex(kw_note)), group_id=event_group_id)
+        return
+
+    if user_msg_upper in ['CHECK BOT', 'TEST BOT', 'TRẠNG THÁI BOT', 'TRANG THAI BOT']:
+        st_info = {}
+        try:
+            st_info = check_scrape_status()
+        except Exception:
+            pass
+        reply_with_auto_shift(event.reply_token, FlexSendMessage(alt_text="🩺 Tình trạng hệ thống Bot", contents=build_bot_health_flex(st_info)), group_id=event_group_id)
+        return
+
+    # 0e. Lệnh mở nhanh Giao diện Web App (CHỈ DÀNH RIÊNG CHO ADMIN_USER_ID)
     if user_msg_upper in ['APP', 'WEB', 'LIFF', 'QUANLY', 'QUẢN LÝ', 'GIAOVIEC', 'GIAO VIỆC']:
-        target_url = resolve_effective_liff_url(event_group_id)
+        if not is_admin_only(user_id):
+            reply_with_auto_shift(event.reply_token, TextSendMessage(text="🔒 Mini Web-App chỉ dành riêng cho Quản lý."), group_id=event_group_id)
+            return
+        if event_group_id:
+            reply_with_auto_shift(
+                event.reply_token,
+                TextSendMessage(text="🔒 Để bảo mật link riêng (tránh người khác trong nhóm bấm chung), bạn nhắn `app` vào khung chat riêng (1-1) với bot nhé — mở lên vẫn điều khiển thẳng nhóm siêu thị."),
+                group_id=event_group_id
+            )
+            return
+        target_url = resolve_admin_liff_url(os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID)
         if not target_url:
             line_bot_api.reply_message(
                 event.reply_token,
