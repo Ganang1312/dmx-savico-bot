@@ -4481,93 +4481,72 @@ def _norm_staff_str(s):
 def get_realtime_snapshot_for_ops():
     """
     Tổng hợp nhanh dữ liệu doanh thu hôm nay, nhân sự và nhóm thi đua sát đích
-    dùng chung cho ĐẨY SỐ, CHỐT CA, KPI cá nhân và tab Tổng Quan trên Mini Web-App.
+    đồng bộ 100% tên bảng & công thức với RT1 và LK1.
     """
     tz = pytz.timezone('Asia/Ho_Chi_Minh')
     now = datetime.now(tz)
     now_str = now.strftime('%H:%M • %d/%m/%Y')
 
-    data = get_dashboard_data("Data_Realtime_BI,Data_Realtime_NV,Data_LuyKe_BI,Data_LuyKe_ThiDua,Config_ThiDua")
+    data = get_dashboard_data(
+        "Data_BI,Data_ThiDua,Config_ThiDua,Data_Realtime_BI,Data_Realtime_NV,Data_Realtime_NV_NganhHang"
+    )
+    bi_rows = data.get("Data_BI", []) or []
+    td_rows = data.get("Data_ThiDua", []) or []
+    cfg_rows = data.get("Config_ThiDua", []) or []
     rt_bi = data.get("Data_Realtime_BI", []) or []
     rt_nv = data.get("Data_Realtime_NV", []) or []
-    lk_bi = data.get("Data_LuyKe_BI", []) or []
-    lk_td = data.get("Data_LuyKe_ThiDua", []) or []
-    cfg_rows = data.get("Config_ThiDua", []) or []
+    rt_nv_detail = data.get("Data_Realtime_NV_NganhHang", []) or []
 
-    # 1. Tổng DTQĐ hôm nay & cảnh báo ngành âm
+    # 1. Tổng DTQĐ hôm nay & cảnh báo ngành âm (chuẩn theo RT1)
     rt_total = 0.0
     neg_cats = []
-    for b in rt_bi:
-        nm = str(get_key_val(b, "ngành hàng", "tên ngành hàng", "nhóm ngành hàng", default="")).strip()
-        if not nm:
+    for r in rt_bi:
+        if is_total_row(r):
             continue
-        raw_dt = parse_number(get_key_val(b, "dt quy đổi", "doanh thu quy đổi", "revenue_kfactor", "doanh thu", "revenue", default=0.0))
-        dt_val = raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
-        if nm.lower() in ("tổng", "tổng cộng", "total", "tổng siêu thị"):
-            rt_total = dt_val
-        else:
-            if dt_val < -0.5:
-                neg_cats.append({"name": shorten_name(nm), "dt": dt_val})
-    if rt_total == 0.0 and rt_bi:
-        for b in rt_bi:
-            nm = str(get_key_val(b, "ngành hàng", "tên ngành hàng", "nhóm ngành hàng", default="")).strip()
-            if nm.lower() not in ("tổng", "tổng cộng", "total", "tổng siêu thị", ""):
-                raw_dt = parse_number(get_key_val(b, "dt quy đổi", "doanh thu quy đổi", "revenue_kfactor", "doanh thu", "revenue", default=0.0))
-                rt_total += raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
+        nganh = get_key_val(r, "Nhóm Ngành Hàng", "nhóm ngành hàng", "Ngành hàng", "salegroupmastername", default=None)
+        if not nganh or str(nganh).strip().upper() == "N/A" or is_total_row(nganh):
+            continue
+        raw_qd = parse_number(get_key_val(r, "Doanh thu Quy đổi", "doanh thu quy đổi", "revenue_KFactor_RT", "revenue_kfactor", "revenue_RT", "Doanh thu", "doanh thu", default=0.0))
+        dtqd = raw_qd / 1000000.0 if abs(raw_qd) >= 1000000 else raw_qd
+        rt_total += dtqd
+        if dtqd < -0.5:
+            neg_cats.append({"name": shorten_name(nganh), "dt": dtqd})
 
-    # 2. Mục tiêu ngày
-    lk_dt = 0.0
-    lk_tg = 0.0
-    for b in lk_bi:
-        nm = str(get_key_val(b, "ngành hàng", "tên ngành hàng", "nhóm ngành hàng", default="")).strip().lower()
-        if nm in ("tổng", "tổng cộng", "total", "tổng siêu thị"):
-            lk_dt = parse_number(get_key_val(b, "dt quy đổi", "doanh thu quy đổi", "doanh thu", default=0.0))
-            lk_tg = parse_number(get_key_val(b, "target", "target (qđ)", "mục tiêu", default=0.0))
-            break
-    if lk_tg <= 0:
-        lk_tg = 1500.0
+    # 2. Mục tiêu ngày & cấu hình (chuẩn theo Data_BI + Config_ThiDua của RT1/LK1)
+    total_row_bi = next((b for b in bi_rows if is_total_row(b)), None)
+    base_target_bi = parse_number(get_key_val(total_row_bi, "Target", "target", default=0.0)) if total_row_bi else 0.0
+    lk_tDT = sum(parse_number(get_key_val(b, "Doanh thu Quy đổi", "Doanh thu", default=0.0)) for b in bi_rows if not is_total_row(b))
+    lk_tTG = sum(parse_number(get_key_val(b, "Target", "target", default=0.0)) for b in bi_rows if not is_total_row(b))
+    if lk_tTG <= 0 and base_target_bi > 0:
+        lk_tTG = base_target_bi
+    if lk_tTG <= 0:
+        lk_tTG = 1500.0
+
+    current_day = now.day
     days_in_month = (datetime(now.year, now.month + 1, 1) - datetime(now.year, now.month, 1)).days if now.month < 12 else 31
-    days_passed = days_in_month if now.day == 1 else now.day - 1
+    days_passed = days_in_month if current_day == 1 else current_day - 1
     days_remaining = max(1, days_in_month - days_passed)
-    target_co_dinh = lk_tg / days_in_month
-    target_bu_tru = max(0.0, (lk_tg - lk_dt) / days_remaining)
-    target_today = target_co_dinh * 2 if now.weekday() in (5, 6) else max(target_co_dinh, target_bu_tru)
-    ht_today = (rt_total / target_today) if target_today > 0 else 0.0
 
-    # 3. Nhân viên realtime
-    staff_list = []
-    for row in rt_nv:
-        ten = str(get_key_val(row, "nhân viên", "tên nhân viên", "tên nv", "staff_name", default="")).strip()
-        if not ten or ten.lower() in ("tổng", "tổng cộng", "total"):
-            continue
-        ma = str(get_key_val(row, "mã nv", "ma_nv", "user", "userid", default="")).strip()
-        if not ma:
-            m = re.search(r"(\d{4,7})", ten)
-            if m:
-                ma = m.group(1)
-        raw_dt = parse_number(get_key_val(row, "doanh thu quy đổi", "dtqđ", "dt quy đổi", "revenue_kfactor", "doanh thu", default=0.0))
-        dt_nv = raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
-        sl_nv = parse_number(get_key_val(row, "số lượng", "sl", "quantity", default=0.0))
-        tg_nv = parse_number(get_key_val(row, "target", "target ngày", "mục tiêu", "mục tiêu ngày", default=0.0))
-        if tg_nv <= 0 and target_today > 0 and len(rt_nv) > 0:
-            tg_nv = target_today / max(1, len(rt_nv))
-        ht_nv = (dt_nv / tg_nv) if tg_nv > 0 else 0.0
-        staff_list.append({
-            "name": shorten_staff_name_user(ten, ma),
-            "full_name": ten,
-            "ma_nv": ma,
-            "sl": int(round(sl_nv)),
-            "dt": dt_nv,
-            "target": tg_nv,
-            "ht": ht_nv
-        })
-    staff_list.sort(key=lambda x: x["dt"], reverse=True)
-    zero_staff = [s for s in staff_list if s["dt"] <= 0]
-    neg_staff = [s for s in staff_list if s["dt"] < -0.5]
+    target_co_dinh = lk_tTG / days_in_month
+    target_bu_tru = max(0.0, (lk_tTG - lk_tDT) / days_remaining)
 
-    # 4. Ngành hàng thi đua sắp về đích (75% - 99% DK) và tụt sâu (<75%)
+    holiday_target = 0.0
+    user_ratio_map = {}
     config_map = {}
     for c in cfg_rows:
+        day_val = parse_number(get_key_val(c, "ngày", "Ngày", default=0.0))
+        if int(day_val) == current_day:
+            ht_val = parse_number(get_key_val(c, "Mục tiêu", "mục tiêu ngày", "mục tiêu", default=0.0))
+            if ht_val > 0:
+                holiday_target = ht_val
+
+        uid = get_key_val(c, "user", "User", "mã nv", "mã nhân viên", default=None)
+        if uid and str(uid).strip():
+            pct = parse_number(get_key_val(c, "tỷ lệ %", "% chia", default=0.0))
+            ratio = pct if pct <= 1 else pct / 100.0
+            uname = str(get_key_val(c, "tên nv", "tên nhân viên", "họ tên", "nhân viên", default="") or "").strip()
+            user_ratio_map[str(uid).strip().upper()] = {"ratio": ratio, "name": uname}
+
         ten = get_key_val(c, "ngành hàng", "nhóm ngành hàng", default=None)
         if ten:
             config_map[str(ten).lower().strip()] = {
@@ -4575,9 +4554,111 @@ def get_realtime_snapshot_for_ops():
                 "isSL": parse_is_sl(get_key_val(c, "isSL", "issl", "đơn vị", "donvi", "loại chỉ tiêu", default=None))
             }
 
+    if holiday_target > 0:
+        target_today = holiday_target
+    else:
+        target_today = target_co_dinh * 2 if now.weekday() in (5, 6) else max(target_co_dinh, target_bu_tru)
+    ht_today = (rt_total / target_today) if target_today > 0 else 0.0
+
+    # 3. Nhân viên realtime (ưu tiên Data_Realtime_NV_NganhHang x K-Factor giống RT1)
+    staff_agg = {}
+    if rt_nv_detail and isinstance(rt_nv_detail, list):
+        for d_row in rt_nv_detail:
+            m_id = str(get_key_val(d_row, "Mã NV", "ma_nv", "user", default="")).strip()
+            store_group = str(get_key_val(d_row, "STOREGROUPNAME", default="")).strip()
+            if not m_id and store_group:
+                m_match = re.match(r"^(\d+)", store_group)
+                if m_match:
+                    m_id = m_match.group(1)
+            if not m_id or m_id.lower() == "online" or m_id == "18001060":
+                continue
+            s_name = str(get_key_val(d_row, "Tên Nhân Viên", "Tên NV", "ten_nv", default="")).strip()
+            if not s_name and store_group and " - " in store_group:
+                s_name = store_group.split(" - ", 1)[1].strip()
+            sl_val = parse_number(get_key_val(d_row, "Số Lượng", "so_luong", default=0.0))
+            raw_rev = parse_number(get_key_val(d_row, "Doanh Thu Quy Đổi", "DTQĐ", "Doanh Thu Thực", "Doanh Thu", "Doanh thu", "doanh_thu_thuc", default=0.0))
+            rev_val = raw_rev / 1000000.0 if abs(raw_rev) >= 1000000 else raw_rev
+            if m_id not in staff_agg:
+                staff_agg[m_id] = {"ma_nv": m_id, "full_name": s_name, "sl": 0.0, "dt": 0.0}
+            if not staff_agg[m_id]["full_name"] and s_name:
+                staff_agg[m_id]["full_name"] = s_name
+            staff_agg[m_id]["sl"] += sl_val
+            staff_agg[m_id]["dt"] += rev_val
+
+    staff_list = []
+    seen_ids = set()
+    if staff_agg:
+        raw_sum = sum(v["dt"] for v in staff_agg.values())
+        scale = (rt_total / raw_sum) if (rt_total > 0 and raw_sum > 0 and abs(rt_total - raw_sum) <= rt_total * 0.25) else 1.0
+        for m_id, v in staff_agg.items():
+            seen_ids.add(m_id.upper())
+            dt_nv = v["dt"] * scale
+            ratio_info = user_ratio_map.get(m_id.upper(), {})
+            ratio = ratio_info.get("ratio", 0.0)
+            tg_nv = (target_today * ratio) if ratio > 0 else (target_today / max(1, len(user_ratio_map) or len(staff_agg)))
+            full_nm = v["full_name"] or ratio_info.get("name") or m_id
+            staff_list.append({
+                "name": shorten_staff_name_user(full_nm, m_id),
+                "full_name": full_nm,
+                "ma_nv": m_id,
+                "sl": int(round(v["sl"])),
+                "dt": dt_nv,
+                "target": tg_nv,
+                "ht": (dt_nv / tg_nv) if tg_nv > 0 else 0.0
+            })
+    else:
+        for row in rt_nv:
+            m_id = str(get_key_val(row, "mã nv", "ma_nv", "user", "rowcode", "staffuser", "employeeid", default="")).strip()
+            ten = str(get_key_val(row, "nhân viên", "tên nhân viên", "tên nv", "ten_nv", "rowname", "staffname", default="")).strip()
+            if not m_id and ten:
+                m = re.search(r"(\d{4,7})", ten)
+                if m:
+                    m_id = m.group(1)
+            if not m_id or m_id.lower() == "online" or m_id == "18001060":
+                continue
+            seen_ids.add(m_id.upper())
+            raw_dt = parse_number(get_key_val(row, "doanh thu quy đổi", "dtqđ", "revenue_kfactor", "doanh thu", default=0.0))
+            dt_nv = raw_dt / 1000000.0 if abs(raw_dt) >= 1000000 else raw_dt
+            sl_nv = parse_number(get_key_val(row, "số lượng", "sl", "quantity", default=0.0))
+            ratio_info = user_ratio_map.get(m_id.upper(), {})
+            ratio = ratio_info.get("ratio", 0.0)
+            tg_nv = parse_number(get_key_val(row, "target", "target ngày", "mục tiêu", default=0.0))
+            if tg_nv <= 0:
+                tg_nv = (target_today * ratio) if ratio > 0 else (target_today / max(1, len(user_ratio_map) or len(rt_nv)))
+            full_nm = ten or ratio_info.get("name") or m_id
+            staff_list.append({
+                "name": shorten_staff_name_user(full_nm, m_id),
+                "full_name": full_nm,
+                "ma_nv": m_id,
+                "sl": int(round(sl_nv)),
+                "dt": dt_nv,
+                "target": tg_nv,
+                "ht": (dt_nv / tg_nv) if tg_nv > 0 else 0.0
+            })
+
+    # Bổ sung nhân sự có trong Config_ThiDua nhưng hôm nay chưa có số (dt = 0)
+    for uid_up, info in user_ratio_map.items():
+        if uid_up not in seen_ids and info.get("ratio", 0.0) > 0:
+            full_nm = info.get("name") or uid_up
+            tg_nv = target_today * info["ratio"]
+            staff_list.append({
+                "name": shorten_staff_name_user(full_nm, uid_up),
+                "full_name": full_nm,
+                "ma_nv": uid_up,
+                "sl": 0,
+                "dt": 0.0,
+                "target": tg_nv,
+                "ht": 0.0
+            })
+
+    staff_list.sort(key=lambda x: x["dt"], reverse=True)
+    zero_staff = [s for s in staff_list if s["dt"] <= 0]
+    neg_staff = [s for s in staff_list if s["dt"] < -0.5]
+
+    # 4. Ngành hàng thi đua từ Data_ThiDua (chuẩn theo LK1)
     near_target_td = []
     lagging_td = []
-    for r in lk_td:
+    for r in td_rows:
         nganh = get_key_val(r, "maingroupname", "main group name", "nhóm ngành hàng", "nhóm ngành hàng chính", "programname", default=None)
         if not nganh or str(nganh).strip().upper() == "N/A":
             continue
