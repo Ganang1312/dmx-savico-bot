@@ -1281,7 +1281,7 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                                 *(
                                     [{
                                         "type": "text",
-                                        "text": f"Mã: {sub_code}",
+                                        "text": f"Mã: {sub_code}" if str(sub_code).isdigit() else str(sub_code),
                                         "color": "#64748B",
                                         "size": "xxs"
                                     }] if sub_code else []
@@ -2334,7 +2334,12 @@ def is_work_command(lines):
     if not lines:
         return False
     head = lines[0].lower()
-    if not (head.startswith("việc") or head.startswith("viec")):
+    if not (
+        head.startswith("việc")
+        or head.startswith("viec")
+        or head.startswith("giao việc")
+        or head.startswith("giao viec")
+    ):
         return False
     if len(lines) >= 2 and lines[1][:1] in BULLETS:
         return True
@@ -2430,9 +2435,16 @@ def merge_broken_task_lines(raw_lines):
         line_clean = l.strip()
         if not line_clean:
             continue
+        low = line_clean.lower()
         if not merged:
             merged.append(line_clean)
-        elif line_clean[0] in BULLETS or line_clean.lower().startswith("việc") or line_clean.lower().startswith("viec"):
+        elif (
+            line_clean[0] in BULLETS
+            or low.startswith("việc")
+            or low.startswith("viec")
+            or low.startswith("giao việc")
+            or low.startswith("giao viec")
+        ):
             merged.append(line_clean)
         else:
             merged[-1] += " " + line_clean
@@ -2486,7 +2498,7 @@ def resolve_mentions(raw_text, mentionees, roster_names=None):
         if str(m.get("type", "user")).lower() == "all":
             token = "all"
         else:
-            # Thông minh: nếu nick LINE chứa mã NV thì thay bằng mã NV
+            # Thông minh: nếu nick LINE chứa mã NV khớp trong roster thì thay bằng mã NV
             matched_code = None
             clean_disp = display.replace("\n", " ").strip()
             for code_match in re.finditer(r"(\d{4,8})", clean_disp):
@@ -2516,7 +2528,29 @@ RETAIL_STOPWORDS = {
     "long lanh", "chien luoc",
     "thao luan", "soan thao",
     "huong duong", "thai duong",
-    "tu lanh", "may giat", "tivi", "dien thoai", "vi tinh", "loa", "phu kien"
+    "tu lanh", "may giat", "tivi", "dien thoai", "vi tinh", "loa", "phu kien",
+    "to mau", "bang gia", "loc nuoc", "may lanh", "kiem tra", "trung bay"
+}
+
+_MENTION_NOISE_TOKENS = {
+    "svc", "aio", "aiovn", "dmx", "savico", "pg", "nv", "st", "ql", "tc",
+    "dt", "đt", "gd", "ml", "tl", "mg", "tv", "vn", "hn", "lb", "kho",
+    "sony", "lg", "samsung", "ss", "panasonic", "pana", "toshiba", "sharp",
+    "aqua", "electrolux", "ecovacs", "sunhouse", "kangaroo", "karofi",
+    "daikin", "casper", "midea", "hisense", "tcl", "oppo", "vivo", "xiaomi",
+    "apple", "realme", "hp", "dell", "asus", "acer", "lenovo", "hitachi",
+    "beko", "bosch", "philips", "bluestone", "tefal", "roborock", "dreame",
+    "funiki", "sanaky", "nagakawa", "gree", "comfee", "karcher", "mutosi",
+    "coway", "aosmith", "hoa", "phat", "hoaphat"
+}
+
+_FALLBACK_STRIP_TOKENS = {
+    "svc", "aio", "aiovn", "dmx", "savico", "dt", "đt", "vn", "hn", "lb", "pg"
+}
+
+_VIET_PREFIX_SURNAMES = {
+    "nguyen", "tran", "le", "pham", "hoang", "huynh", "phan", "vu", "vo",
+    "dang", "bui", "do", "ho", "ngo", "duong", "ly", "pg", "nv", "ql", "tc"
 }
 
 
@@ -2531,29 +2565,172 @@ def build_roster_indexes(roster_dict):
     code_map = {}
     alias_exact_map = {}
     alias_norm_map = {}
+
+    def _add_alias(alias_str, full_nm):
+        alias_str = str(alias_str or "").strip()
+        if len(alias_str) < 2 or alias_str.isdigit():
+            return
+        exact = unicodedata.normalize('NFC', alias_str.lower())
+        if full_nm not in alias_exact_map.get(exact, []):
+            alias_exact_map.setdefault(exact, []).append(full_nm)
+        norm = normalize_person_key(alias_str)
+        if norm and len(norm) >= 2 and full_nm not in alias_norm_map.get(norm, []):
+            alias_norm_map.setdefault(norm, []).append(full_nm)
+
     for nm in all_names:
         for c in re.findall(r"(\d{4,8})", nm):
             code_map[c] = nm
-        first_alias = re.split(r"[-–_\s]", nm)[0].strip()
-        if len(first_alias) >= 2:
-            exact = unicodedata.normalize('NFC', first_alias.lower())
-            alias_exact_map.setdefault(exact, []).append(nm)
-            norm = normalize_person_key(first_alias)
-            alias_norm_map.setdefault(norm, []).append(nm)
+        parts = [p for p in re.split(r"[-–_\s.]+", nm) if p and not p.isdigit()]
+        if parts:
+            _add_alias(parts[0], nm)
+            # Nếu tên trên Sheet dạng "PG Yến" hoặc "Nguyễn Thị Yến", lập chỉ mục thêm tên gọi cuối cùng
+            if len(parts) >= 2 and normalize_person_key(parts[0]) in _VIET_PREFIX_SURNAMES:
+                _add_alias(parts[-1], nm)
     return all_names, code_map, alias_exact_map, alias_norm_map
 
 
-def extract_assignees_smart(line_str, roster_dict, code_map, alias_exact_map, alias_norm_map):
+def _clean_fallback_mention_name(tag_spaced):
+    """
+    Tạo tên hiển thị gọn đẹp từ nick LINE được tag @ (khi người đó chưa có trong Sheet schedules).
+    Ví dụ:
+      - 'SVC.Yến.SONY.ĐT' -> 'Yến SONY'
+      - 'Hà PG LG Savico' -> 'Hà LG'
+      - 'Ngân- Ecovacs' -> 'Ngân Ecovacs'
+      - 'SVC😳LONG😳AIO😳90509🙂' -> 'LONG-90509'
+      - 'SVC🍓Khánh 97536- AIO' -> 'Khánh-97536'
+    """
+    raw = str(tag_spaced or "").replace(MENTION_SPACE, " ").strip()
+    # Loại bỏ emoji và ký tự đặc biệt, giữ lại chữ cái tiếng Việt và số
+    tokens = re.findall(r"[a-zA-ZÀ-ỹ0-9]+", raw)
+    if not tokens:
+        return ""
+    codes = [t for t in tokens if re.fullmatch(r"\d{4,8}", t)]
+    words = [t for t in tokens if not t.isdigit()]
+    kept_words = [
+        w for w in words
+        if normalize_person_key(w) not in _FALLBACK_STRIP_TOKENS
+        and unicodedata.normalize('NFC', w.lower()) not in _FALLBACK_STRIP_TOKENS
+    ]
+    if not kept_words:
+        kept_words = words
+    if kept_words and codes:
+        return f"{kept_words[0]}-{codes[0]}"
+    if kept_words:
+        return " ".join(kept_words[:2])
+    if codes:
+        return codes[0]
+    return raw[:24]
+
+
+def _pick_best_candidate(cands, all_tokens, roster_dict):
+    """Chọn duy nhất 1 người từ danh sách trùng tên bằng các từ khóa phụ (hãng, PG, họ tên...)."""
+    if not cands:
+        return None
+    if len(cands) == 1:
+        return cands[0]
+
+    tok_norms = {normalize_person_key(t) for t in all_tokens if t}
+    pg_set = set(roster_dict.get("PG", [])) if isinstance(roster_dict, dict) else set()
+    nv_set = set(roster_dict.get("NV", [])) if isinstance(roster_dict, dict) else set()
+
+    scored = []
+    for c in cands:
+        c_words = set(re.findall(r"[a-z0-9]+", normalize_person_key(c)))
+        score = len(c_words & tok_norms)
+        if "pg" in tok_norms and c in pg_set:
+            score += 2
+        if ("nv" in tok_norms or "aio" in tok_norms) and c in nv_set:
+            score += 1
+        scored.append((score, c))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    if len(scored) >= 2 and scored[0][0] > scored[1][0]:
+        return scored[0][1]
+    return None
+
+
+def _resolve_single_mention_tag(raw_tag, roster_dict, code_map, alias_exact_map, alias_norm_map, allow_fallback=True):
+    """
+    Giải mã 1 thẻ @mention (có thể chứa dấu chấm, khoảng trắng, gạch nối, emoji, tên hãng...).
+    Trả về danh sách tên người nhận tương ứng.
+    """
+    tag_spaced = str(raw_tag or "").lstrip("@").replace(MENTION_SPACE, " ").strip()
+    if not tag_spaced:
+        return []
+
+    low_clean = re.sub(r"[^a-zA-ZÀ-ỹ0-9]+", "", tag_spaced).lower()
+    # 1. Từ khóa nhóm (@all, @nv, @pg, @st, @ql, @tc)
+    if low_clean in GROUP_KEYWORDS:
+        out = []
+        for g in GROUP_KEYWORDS[low_clean]:
+            for nm in (roster_dict.get(g, []) if isinstance(roster_dict, dict) else []):
+                if nm not in out:
+                    out.append(nm)
+        return out
+
+    # 2. Mã nhân viên 4-8 chữ số khớp trong roster (vd: @SVC😳LONG😳AIO😳90509🙂 -> Long-90509)
+    for c in re.findall(r"(\d{4,8})", tag_spaced):
+        if c in code_map:
+            return [code_map[c]]
+
+    # 3. Khớp nguyên chuỗi @tag đơn giản (@Khánh, @Yến, @dung...)
+    tag_exact = unicodedata.normalize('NFC', tag_spaced.lower())
+    tag_norm = normalize_person_key(tag_spaced)
+    tokens = re.findall(r"[a-zA-ZÀ-ỹ0-9]+", tag_spaced)
+
+    if tag_exact in alias_exact_map:
+        best = _pick_best_candidate(alias_exact_map[tag_exact], tokens, roster_dict)
+        if best:
+            return [best]
+    if tag_norm in alias_norm_map:
+        best = _pick_best_candidate(alias_norm_map[tag_norm], tokens, roster_dict)
+        if best:
+            return [best]
+
+    # 4. Tách từng từ trong nick LINE phức tạp (vd: SVC.Yến.SONY.ĐT, Hà PG LG Savico, Ngân- Ecovacs)
+    name_tokens = [
+        t for t in tokens
+        if len(t) >= 2 and not t.isdigit()
+        and normalize_person_key(t) not in _MENTION_NOISE_TOKENS
+        and unicodedata.normalize('NFC', t.lower()) not in _MENTION_NOISE_TOKENS
+    ]
+
+    # Ưu tiên khớp chính xác có dấu tiếng Việt (NFC)
+    for t in name_tokens:
+        t_exact = unicodedata.normalize('NFC', t.lower())
+        if t_exact in alias_exact_map:
+            best = _pick_best_candidate(alias_exact_map[t_exact], tokens, roster_dict)
+            if best:
+                return [best]
+
+    # Sau đó thử khớp không dấu (vd: LONG -> Long, Yen -> Yến)
+    for t in name_tokens:
+        t_norm = normalize_person_key(t)
+        if t_norm in alias_norm_map:
+            best = _pick_best_candidate(alias_norm_map[t_norm], tokens, roster_dict)
+            if best:
+                return [best]
+
+    # 5. Nếu quản lý đã chủ động tag @ người này trên LINE nhưng họ chưa có trong cột Sheet schedules
+    #    (vd: PG hãng mới/PG thời vụ), tự làm sạch tên từ nick LINE để vẫn giao việc trơn tru.
+    if allow_fallback:
+        fb = _clean_fallback_mention_name(tag_spaced)
+        if fb and len(fb) >= 2:
+            return [fb]
+
+    return []
+
+
+def extract_assignees_smart(line_str, roster_dict, code_map, alias_exact_map, alias_norm_map, allow_mention_fallback=True):
     """
     Nhận diện người nhận việc thông minh và an toàn:
-    1. Nhóm từ khóa: @all, @nv, @pg, @st, @ql...
+    1. Thẻ @mention: hỗ trợ từ khóa nhóm (@all, @nv, @pg...), mã NV, tên ngắn (@Khánh)
+       và cả nick LINE phức tạp có dấu chấm/khoảng trắng/gạch nối/emoji (@SVC.Yến.SONY.ĐT, @Hà PG LG Savico...).
     2. Mã nhân viên thực tế: dãy 4-8 số có trong code_map.
-    3. Thẻ @mention theo tên (@Khánh, @Công, @Huy, @dung...)
-    4. Tên nhân viên KHÔNG CÓ @:
+    3. Tên nhân viên KHÔNG CÓ @:
        - Phải khớp chính xác dấu tiếng Việt (NFC): ví dụ 'dũng' != 'dụng', 'công' != 'cộng'.
        - Loại trừ các thuật ngữ ngành hàng (RETAIL_STOPWORDS) như 'gia dụng', 'công việc'...
        - Chỉ gán khi trong ca trực duy nhất 1 người có tên đó.
-    Tuyệt đối không lấy token rác (SVC, AIO, v.v.) làm người nhận.
     """
     assigned = []
     _seen = set()
@@ -2563,31 +2740,24 @@ def extract_assignees_smart(line_str, roster_dict, code_map, alias_exact_map, al
             _seen.add(nm)
             assigned.append(nm)
 
-    low = line_str.lower()
-    # 1. Quét từ khóa nhóm (@all, @nv, @pg...)
-    for kw, grps in GROUP_KEYWORDS.items():
-        if re.search(r"@" + re.escape(kw) + r"\b", low):
-            for g in grps:
-                for nm in roster_dict.get(g, []):
-                    add_nm(nm)
+    # 1. Quét các thẻ @mention (bao gồm cả nhóm @all/@nv/@pg và nick phức tạp có MENTION_SPACE)
+    for m in re.finditer(r"@([^\s,;:()@]+)", line_str):
+        for nm in _resolve_single_mention_tag(
+            m.group(1),
+            roster_dict,
+            code_map,
+            alias_exact_map,
+            alias_norm_map,
+            allow_fallback=allow_mention_fallback,
+        ):
+            add_nm(nm)
 
-    # 2. Quét tất cả mã nhân viên (dãy 4-8 chữ số)
+    # 2. Quét tất cả mã nhân viên (dãy 4-8 chữ số) đứng rời trong dòng
     for c in re.findall(r"(\d{4,8})", line_str):
         if c in code_map:
             add_nm(code_map[c])
 
-    # 3. Quét các thẻ @mention theo tên (@Khánh, @Công, @Huy, @dung...)
-    for m in re.finditer(r"@([^\s,;:()]+)", line_str):
-        tag = m.group(1).strip()
-        tag_exact = unicodedata.normalize('NFC', tag.lower())
-        tag_norm = normalize_person_key(tag)
-        if tag_exact in alias_exact_map and len(alias_exact_map[tag_exact]) == 1:
-            add_nm(alias_exact_map[tag_exact][0])
-        elif tag_norm in alias_norm_map and len(alias_norm_map[tag_norm]) == 1:
-            add_nm(alias_norm_map[tag_norm][0])
-
-    # 4. Quét tên nhân viên KHÔNG CÓ DẤU @ (ví dụ đứng cuối dòng: '- wearable, đồng hồ thời trang Công')
-    # Loại bỏ các thẻ @... và các cụm thuật ngữ ngành hàng trước khi quét từ
+    # 3. Quét tên nhân viên KHÔNG CÓ DẤU @ (ví dụ đứng cuối dòng: '- wearable, đồng hồ thời trang Công')
     clean_no_mentions = re.sub(r"@[^\s@]+", " ", line_str)
     check_text = clean_no_mentions
     for term in RETAIL_STOPWORDS:
@@ -2605,6 +2775,43 @@ def extract_assignees_smart(line_str, roster_dict, code_map, alias_exact_map, al
     return assigned
 
 
+def _extract_assignees_from_mention_segment(seg_str, roster_dict, code_map, alias_exact_map, alias_norm_map):
+    """
+    Tách người nhận từ vế chứa @mention (hỗ trợ cả trường hợp người dùng copy-paste text thuần
+    có khoảng trắng trong nick như '@Hà PG LG Savico' mà không có metadata mentionees của LINE).
+    """
+    assigned = []
+    _seen = set()
+
+    def add_nm(nm):
+        if nm and nm not in _seen:
+            _seen.add(nm)
+            assigned.append(nm)
+
+    if "@" in seg_str:
+        # Tách theo từng dấu @ để giữ nguyên cả nick nhiều từ (vd: "@Hà PG LG Savico @Ngân- Ecovacs")
+        chunks = [ch.strip(" ,;:-") for ch in re.split(r"(?=@)", seg_str) if ch.strip()]
+        for ch in chunks:
+            if ch.startswith("@"):
+                for nm in _resolve_single_mention_tag(
+                    ch[1:],
+                    roster_dict,
+                    code_map,
+                    alias_exact_map,
+                    alias_norm_map,
+                    allow_fallback=True,
+                ):
+                    add_nm(nm)
+            else:
+                for nm in extract_assignees_smart(ch, roster_dict, code_map, alias_exact_map, alias_norm_map):
+                    add_nm(nm)
+    else:
+        for nm in extract_assignees_smart(seg_str, roster_dict, code_map, alias_exact_map, alias_norm_map):
+            add_nm(nm)
+
+    return assigned
+
+
 def clean_task_desc(line_str, assigned_names):
     """
     Dọn dẹp chuỗi mô tả công việc, loại bỏ token tag, mã nhân viên và tên người nhận đã gán.
@@ -2615,7 +2822,8 @@ def clean_task_desc(line_str, assigned_names):
     s = re.sub(r"\b(SVC|AIO|AIOvn|vn)\b", " ", s, flags=re.IGNORECASE)
     for nm in assigned_names:
         first = re.split(r"[-–_\s]", nm)[0].strip()
-        s = re.sub(r"\b" + re.escape(first) + r"\b", " ", s, flags=re.IGNORECASE)
+        if first:
+            s = re.sub(r"\b" + re.escape(first) + r"\b", " ", s, flags=re.IGNORECASE)
         s = re.sub(r"\b" + re.escape(nm) + r"\b", " ", s, flags=re.IGNORECASE)
     s = re.sub(r"[\s,;:\-_–—]+$", "", s)
     s = re.sub(r"\s+", " ", s).strip(" ,;:-_–—")
@@ -2631,8 +2839,10 @@ def parse_work_command(lines, roster_names):
         return {"job": None, "header_names": [], "assignments": [], "errors": ["Không có nội dung tin nhắn."]}
 
     header = (lines[0] if lines else "").strip()
-    header_body = re.sub(r"^(việc|viec)\b", "", header, flags=re.IGNORECASE).strip(" :;-")
-    header_names = extract_assignees_smart(header_body, roster_names, code_map, alias_exact_map, alias_norm_map)
+    header_body = re.sub(r"^(?:giao\s+)?(?:việc|viec)\b", "", header, flags=re.IGNORECASE).strip(" :;-")
+    header_names = extract_assignees_smart(
+        header_body, roster_names, code_map, alias_exact_map, alias_norm_map, allow_mention_fallback=True
+    )
     header_task = clean_task_desc(header_body, header_names)
     job = header_task or (header_body if not header_names else None)
 
@@ -2647,14 +2857,37 @@ def parse_work_command(lines, roster_names):
         if not body:
             continue
 
-        names = extract_assignees_smart(s, roster_names, code_map, alias_exact_map, alias_norm_map)
+        names = []
+        task_text = ""
+
+        # Hỗ trợ chuẩn cú pháp phân nhánh:
+        #   - Tivi: @SVC.Yến.SONY.ĐT         (việc nhỏ trước dấu ':', người nhận sau dấu ':')
+        #   - @SVC.Yến.SONY.ĐT: Tivi         (người nhận trước dấu ':', việc nhỏ sau dấu ':')
+        if ":" in body:
+            left, right = body.split(":", 1)
+            left_clean = left.strip(" ,;:-_–—")
+            right_clean = right.strip(" ,;:-_–—")
+            if "@" in right and "@" not in left and left_clean:
+                names = _extract_assignees_from_mention_segment(
+                    right, roster_names, code_map, alias_exact_map, alias_norm_map
+                )
+                task_text = left_clean
+            elif "@" in left and "@" not in right and right_clean:
+                names = _extract_assignees_from_mention_segment(
+                    left, roster_names, code_map, alias_exact_map, alias_norm_map
+                )
+                task_text = right_clean
+
+        if not names:
+            names = extract_assignees_smart(s, roster_names, code_map, alias_exact_map, alias_norm_map)
         if not names:
             names = list(header_names)
         if not names:
-            errors.append("Dòng “%s”: chưa chỉ định ai làm." % s)
+            errors.append("Dòng “%s”: chưa chỉ định ai làm." % s.replace(MENTION_SPACE, " "))
             continue
 
-        task_text = clean_task_desc(s, names)
+        if not task_text:
+            task_text = clean_task_desc(s, names)
         if not task_text:
             task_text = job or "Công việc giao thêm"
 
