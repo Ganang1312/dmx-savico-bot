@@ -1315,6 +1315,7 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                 "wrap": True,
                 "margin": "xs"
             })
+            use_compact_cells = len(pending_list) > 18
             for i in range(0, len(pending_list), 2):
                 pair = pending_list[i:i + 2]
                 row_cells = []
@@ -1322,95 +1323,126 @@ def _render_assignees_ui(assignees_list, indent_px="0px"):
                     t_id = a.get('task_id')
                     assignee = a.get('assignee', '')
                     first_name, sub_code, initial = _parse_assignee_components(assignee)
-                    palette = _get_avatar_style(first_name)
-                    cell = {
-                        "type": "box",
-                        "layout": "horizontal",
-                        "flex": 1,
-                        "backgroundColor": "#FFFFFF",
-                        "borderColor": "#CBD5E1",
-                        "borderWidth": "1px",
-                        "cornerRadius": "md",
-                        "paddingAll": "xs",
-                        "paddingStart": "6px",
-                        "paddingEnd": "6px",
-                        "alignItems": "center",
-                        "spacing": "xs",
-                        "action": {
-                            "type": "postback",
-                            "label": "Hoàn tất",
-                            "data": build_postback_data({"action": "complete_adhoc_task", "task_id": t_id, "assignee": str(assignee)[:25], "target_status": "complete"})
-                        },
-                        "contents": [
-                            {
-                                "type": "box",
-                                "layout": "vertical",
-                                "width": "22px",
-                                "height": "22px",
-                                "cornerRadius": "11px",
-                                "backgroundColor": palette["bg"],
-                                "borderColor": palette["border"],
-                                "borderWidth": "1px",
-                                "justifyContent": "center",
-                                "alignItems": "center",
-                                "flex": 0,
-                                "contents": [
-                                    {
-                                        "type": "text",
-                                        "text": initial,
-                                        "size": "xxs",
-                                        "weight": "bold",
-                                        "color": palette["text"],
-                                        "align": "center"
-                                    }
-                                ]
-                            },
-                            {
-                                "type": "box",
-                                "layout": "vertical",
-                                "flex": 1,
-                                "spacing": "none",
-                                "contents": [
-                                    {
-                                        "type": "text",
-                                        "text": first_name,
-                                        "size": "xs",
-                                        "weight": "bold",
-                                        "color": "#0F172A",
-                                        "wrap": False
-                                    },
-                                    *(
-                                        [{
-                                            "type": "text",
-                                            "text": sub_code,
-                                            "size": "xxs",
-                                            "color": "#64748B",
-                                            "wrap": False
-                                        }] if sub_code else []
-                                    )
-                                ]
-                            },
-                            {
-                                "type": "box",
-                                "layout": "vertical",
-                                "backgroundColor": "#10B981",
-                                "cornerRadius": "xs",
-                                "paddingAll": "2px",
-                                "paddingStart": "4px",
-                                "paddingEnd": "4px",
-                                "flex": 0,
-                                "contents": [
-                                    {
-                                        "type": "text",
-                                        "text": "Xong",
-                                        "size": "xxs",
-                                        "color": "#FFFFFF",
-                                        "weight": "bold"
-                                    }
-                                ]
-                            }
+                    pb_data = build_postback_data({
+                        "action": "complete_adhoc_task",
+                        "task_id": t_id,
+                        "assignee": str(assignee)[:25],
+                        "target_status": "complete"
+                    })
+                    if use_compact_cells:
+                        # Chế độ gọn cho nhóm đông (@All 20-60+ người): bỏ avatar tròn để giảm >50% dung lượng JSON, tránh chạm trần 50KB của LINE
+                        name_col = [
+                            {"type": "text", "text": first_name, "size": "xs", "weight": "bold", "color": "#0F172A"}
                         ]
-                    }
+                        if sub_code:
+                            name_col.append({"type": "text", "text": sub_code, "size": "xxs", "color": "#64748B"})
+                        cell = {
+                            "type": "box",
+                            "layout": "horizontal",
+                            "flex": 1,
+                            "backgroundColor": "#FFFFFF",
+                            "borderColor": "#CBD5E1",
+                            "borderWidth": "1px",
+                            "cornerRadius": "md",
+                            "paddingAll": "xs",
+                            "alignItems": "center",
+                            "spacing": "xs",
+                            "action": {"type": "postback", "label": "Hoàn tất", "data": pb_data},
+                            "contents": [
+                                {"type": "box", "layout": "vertical", "flex": 1, "contents": name_col},
+                                {"type": "text", "text": "✓", "size": "sm", "weight": "bold", "color": "#10B981", "flex": 0}
+                            ]
+                        }
+                    else:
+                        palette = _get_avatar_style(first_name)
+                        cell = {
+                            "type": "box",
+                            "layout": "horizontal",
+                            "flex": 1,
+                            "backgroundColor": "#FFFFFF",
+                            "borderColor": "#CBD5E1",
+                            "borderWidth": "1px",
+                            "cornerRadius": "md",
+                            "paddingAll": "xs",
+                            "paddingStart": "6px",
+                            "paddingEnd": "6px",
+                            "alignItems": "center",
+                            "spacing": "xs",
+                            "action": {
+                                "type": "postback",
+                                "label": "Hoàn tất",
+                                "data": pb_data
+                            },
+                            "contents": [
+                                {
+                                    "type": "box",
+                                    "layout": "vertical",
+                                    "width": "22px",
+                                    "height": "22px",
+                                    "cornerRadius": "11px",
+                                    "backgroundColor": palette["bg"],
+                                    "borderColor": palette["border"],
+                                    "borderWidth": "1px",
+                                    "justifyContent": "center",
+                                    "alignItems": "center",
+                                    "flex": 0,
+                                    "contents": [
+                                        {
+                                            "type": "text",
+                                            "text": initial,
+                                            "size": "xxs",
+                                            "weight": "bold",
+                                            "color": palette["text"],
+                                            "align": "center"
+                                        }
+                                    ]
+                                },
+                                {
+                                    "type": "box",
+                                    "layout": "vertical",
+                                    "flex": 1,
+                                    "spacing": "none",
+                                    "contents": [
+                                        {
+                                            "type": "text",
+                                            "text": first_name,
+                                            "size": "xs",
+                                            "weight": "bold",
+                                            "color": "#0F172A",
+                                            "wrap": False
+                                        },
+                                        *(
+                                            [{
+                                                "type": "text",
+                                                "text": sub_code,
+                                                "size": "xxs",
+                                                "color": "#64748B",
+                                                "wrap": False
+                                            }] if sub_code else []
+                                        )
+                                    ]
+                                },
+                                {
+                                    "type": "box",
+                                    "layout": "vertical",
+                                    "backgroundColor": "#10B981",
+                                    "cornerRadius": "xs",
+                                    "paddingAll": "2px",
+                                    "paddingStart": "4px",
+                                    "paddingEnd": "4px",
+                                    "flex": 0,
+                                    "contents": [
+                                        {
+                                            "type": "text",
+                                            "text": "Xong",
+                                            "size": "xxs",
+                                            "color": "#FFFFFF",
+                                            "weight": "bold"
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
                     row_cells.append(cell)
                 if len(row_cells) == 1:
                     row_cells.append({"type": "filler", "flex": 1})
@@ -2324,13 +2356,19 @@ PLACEHOLDER = {
     "khong co ai", "chua co", "-", "--", "0",
 }
 
-BULLETS = "-*•+–—"
+BULLETS = "-*•+–—‐‑−⁃"
 
 _ONE_LINE_RE = re.compile(r"^\s*\S+\s+@[^:]+:\s*(\S.*)$")
 
 
+def _clean_line_invisible(s):
+    s = unicodedata.normalize('NFC', str(s or ''))
+    s = re.sub(r'[\u200b\u200c\u200d\u2060\ufeff]', '', s)
+    return s.replace('\u00a0', ' ').strip()
+
+
 def is_work_command(lines):
-    lines = [l.strip() for l in lines if l.strip()]
+    lines = [_clean_line_invisible(l) for l in lines if _clean_line_invisible(l)]
     if not lines:
         return False
     head = lines[0].lower()
@@ -2432,7 +2470,7 @@ def merge_broken_task_lines(raw_lines):
     """
     merged = []
     for l in raw_lines:
-        line_clean = l.strip()
+        line_clean = _clean_line_invisible(l)
         if not line_clean:
             continue
         low = line_clean.lower()
