@@ -1314,19 +1314,32 @@ def build_luyke_flex():
     return [flex_bubble_p1, flex_bubble_p2]
 
 def shorten_staff_name_user(full_name, user_id=None):
+    uid_str = str(user_id).strip() if user_id is not None and str(user_id).strip() else None
     if not full_name:
-        return f"NV-{user_id}" if user_id else "NV"
-    full_name = str(full_name).strip()
-    extracted_user = user_id
-    if " - " in full_name:
-        parts = full_name.split(" - ")
+        return f"NV-{uid_str}" if uid_str else "NV"
+    raw = str(full_name).strip()
+    extracted_user = uid_str
+    if " - " in raw:
+        parts = raw.split(" - ")
         if not extracted_user and parts[0].strip().isdigit():
             extracted_user = parts[0].strip()
-        full_name = parts[-1].strip()
-    
-    name_parts = full_name.split()
-    first_name = name_parts[-1] if name_parts else full_name
-    
+        raw = parts[-1].strip()
+    # Nếu raw đã có dạng "Dương-61169" thì tách tên và mã gọn gàng
+    m_dash = re.match(r"^(.+?)\s*[-–]\s*(\d{4,8})$", raw)
+    if m_dash:
+        raw_nm = m_dash.group(1).strip()
+        if not extracted_user:
+            extracted_user = m_dash.group(2).strip()
+        raw = raw_nm
+
+    # Nếu tên chỉ toàn chữ số (vd: "61169") thì tránh ghép thành "61169-61169"
+    if raw.isdigit():
+        return f"NV-{extracted_user or raw}"
+
+    name_parts = raw.split()
+    first_name = name_parts[-1] if name_parts else raw
+    if extracted_user and first_name == extracted_user:
+        return f"NV-{extracted_user}"
     if extracted_user:
         return f"{first_name}-{extracted_user}"
     return first_name
@@ -4478,17 +4491,67 @@ def _norm_staff_str(s):
     return ''.join(c for c in unicodedata.normalize('NFD', txt) if unicodedata.category(c) != 'Mn')
 
 
+def _load_shift_and_roster_maps(now_vn):
+    """
+    Lấy danh sách nhân viên ĐANG TRONG CA (Ca Sáng / Ca Chiều) và bảng ánh xạ Mã NV -> Tên chuẩn (vd: 61169 -> Dương-61169)
+    từ Google Sheets schedules.
+    """
+    is_morning = (now_vn.hour < 14) or (now_vn.hour == 14 and now_vn.minute < 30)
+    session_key = 'ansang' if is_morning else 'anchieu'
+    shift_label = 'Ca Sáng' if is_morning else 'Ca Chiều'
+
+    code_to_roster = {}
+    working_codes = set()
+    working_names_norm = set()
+    working_nv_list = []
+
+    try:
+        from meal_handler import get_task_roster, get_working_staff
+        roster = get_task_roster() or {}
+        for grp in ('NV', 'QL+TC', 'PG'):
+            for nm in roster.get(grp, []) or []:
+                nm_s = str(nm).strip()
+                for c in re.findall(r"(\d{4,8})", nm_s):
+                    code_to_roster[c] = nm_s
+
+        working = get_working_staff(session_key) or {}
+        working_nv_list = [str(x).strip() for x in (working.get('NV', []) or []) if str(x).strip()]
+        for nm_s in working_nv_list:
+            codes = re.findall(r"(\d{4,8})", nm_s)
+            for c in codes:
+                working_codes.add(c)
+                if c not in code_to_roster:
+                    code_to_roster[c] = nm_s
+            first_part = re.split(r"[-–_\s]", nm_s)[0].strip()
+            if len(first_part) >= 2:
+                working_names_norm.add(_norm_staff_str(first_part))
+    except Exception as e:
+        print(f"[dayso shift/roster load] {e}")
+
+    return {
+        "session_key": session_key,
+        "shift_label": shift_label,
+        "code_to_roster": code_to_roster,
+        "working_codes": working_codes,
+        "working_names_norm": working_names_norm,
+        "working_nv_list": working_nv_list,
+    }
+
+
 def get_realtime_snapshot_for_ops():
     """
-    Tổng hợp nhanh dữ liệu doanh thu hôm nay, nhân sự và nhóm thi đua sát đích
+    Tổng hợp nhanh dữ liệu doanh thu hôm nay, nhân sự ĐANG TRONG CA và nhóm thi đua yếu/sát đích
     đồng bộ 100% tên bảng & công thức với RT1 và LK1.
     """
     tz = pytz.timezone('Asia/Ho_Chi_Minh')
     now = datetime.now(tz)
     now_str = now.strftime('%H:%M • %d/%m/%Y')
 
+    shift_ctx = _load_shift_and_roster_maps(now)
+    code_to_name = dict(shift_ctx["code_to_roster"])
+
     data = get_dashboard_data(
-        "Data_BI,Data_ThiDua,Config_ThiDua,Data_Realtime_BI,Data_Realtime_NV,Data_Realtime_NV_NganhHang"
+        "Data_BI,Data_ThiDua,Config_ThiDua,Data_Realtime_BI,Data_Realtime_NV,Data_Realtime_NV_NganhHang,Data_NV_BI"
     )
     bi_rows = data.get("Data_BI", []) or []
     td_rows = data.get("Data_ThiDua", []) or []
@@ -4496,6 +4559,18 @@ def get_realtime_snapshot_for_ops():
     rt_bi = data.get("Data_Realtime_BI", []) or []
     rt_nv = data.get("Data_Realtime_NV", []) or []
     rt_nv_detail = data.get("Data_Realtime_NV_NganhHang", []) or []
+    nv_bi_rows = data.get("Data_NV_BI", []) or []
+
+    # Bổ sung bảng tra tên chuẩn từ Data_NV_BI (tránh hiển thị 61169-61169)
+    for r_nv in nv_bi_rows:
+        m_id = str(get_key_val(r_nv, "Mã NV", "ma_nv", "user", "User", "rowcode", default="")).strip()
+        nm = str(get_key_val(r_nv, "Tên Nhân Viên", "Tên NV", "ten_nv", "nhân viên", "Nhân viên", "rowname", default="")).strip()
+        if not m_id and nm:
+            mm = re.search(r"(\d{4,8})", nm)
+            if mm:
+                m_id = mm.group(1)
+        if m_id and nm and not nm.isdigit() and m_id not in code_to_name:
+            code_to_name[m_id] = nm
 
     # 1. Tổng DTQĐ hôm nay & cảnh báo ngành âm (chuẩn theo RT1)
     rt_total = 0.0
@@ -4542,10 +4617,13 @@ def get_realtime_snapshot_for_ops():
 
         uid = get_key_val(c, "user", "User", "mã nv", "mã nhân viên", default=None)
         if uid and str(uid).strip():
+            uid_clean = str(uid).strip().upper()
             pct = parse_number(get_key_val(c, "tỷ lệ %", "% chia", default=0.0))
             ratio = pct if pct <= 1 else pct / 100.0
             uname = str(get_key_val(c, "tên nv", "tên nhân viên", "họ tên", "nhân viên", default="") or "").strip()
-            user_ratio_map[str(uid).strip().upper()] = {"ratio": ratio, "name": uname}
+            if uname and not uname.isdigit() and uid_clean not in code_to_name:
+                code_to_name[uid_clean] = uname
+            user_ratio_map[uid_clean] = {"ratio": ratio, "name": uname or code_to_name.get(uid_clean, "")}
 
         ten = get_key_val(c, "ngành hàng", "nhóm ngành hàng", default=None)
         if ten:
@@ -4559,6 +4637,27 @@ def get_realtime_snapshot_for_ops():
     else:
         target_today = target_co_dinh * 2 if now.weekday() in (5, 6) else max(target_co_dinh, target_bu_tru)
     ht_today = (rt_total / target_today) if target_today > 0 else 0.0
+
+    def _resolve_best_full_name(raw_nm, m_id):
+        m_str = str(m_id or "").strip()
+        if raw_nm and str(raw_nm).strip() and not str(raw_nm).strip().isdigit():
+            return str(raw_nm).strip()
+        if m_str in code_to_name:
+            return code_to_name[m_str]
+        if m_str.upper() in code_to_name:
+            return code_to_name[m_str.upper()]
+        return m_str
+
+    def _is_on_shift(m_id, display_name):
+        if not shift_ctx["working_nv_list"]:
+            return True
+        m_str = str(m_id or "").strip()
+        if m_str and m_str in shift_ctx["working_codes"]:
+            return True
+        first_nm = re.split(r"[-–_\s]", str(display_name or ""))[0].strip()
+        if first_nm and _norm_staff_str(first_nm) in shift_ctx["working_names_norm"]:
+            return True
+        return False
 
     # 3. Nhân viên realtime (ưu tiên Data_Realtime_NV_NganhHang x K-Factor giống RT1)
     staff_agg = {}
@@ -4587,6 +4686,8 @@ def get_realtime_snapshot_for_ops():
 
     staff_list = []
     seen_ids = set()
+    default_div = max(1, len(shift_ctx["working_nv_list"]) or len(user_ratio_map) or len(staff_agg) or len(rt_nv))
+
     if staff_agg:
         raw_sum = sum(v["dt"] for v in staff_agg.values())
         scale = (rt_total / raw_sum) if (rt_total > 0 and raw_sum > 0 and abs(rt_total - raw_sum) <= rt_total * 0.25) else 1.0
@@ -4595,16 +4696,19 @@ def get_realtime_snapshot_for_ops():
             dt_nv = v["dt"] * scale
             ratio_info = user_ratio_map.get(m_id.upper(), {})
             ratio = ratio_info.get("ratio", 0.0)
-            tg_nv = (target_today * ratio) if ratio > 0 else (target_today / max(1, len(user_ratio_map) or len(staff_agg)))
-            full_nm = v["full_name"] or ratio_info.get("name") or m_id
+            tg_nv = (target_today * ratio) if ratio > 0 else (target_today / default_div)
+            full_nm = _resolve_best_full_name(v["full_name"] or ratio_info.get("name"), m_id)
+            disp_nm = shorten_staff_name_user(full_nm, m_id)
             staff_list.append({
-                "name": shorten_staff_name_user(full_nm, m_id),
+                "name": disp_nm,
                 "full_name": full_nm,
                 "ma_nv": m_id,
                 "sl": int(round(v["sl"])),
                 "dt": dt_nv,
                 "target": tg_nv,
-                "ht": (dt_nv / tg_nv) if tg_nv > 0 else 0.0
+                "missing": max(0.0, tg_nv - dt_nv),
+                "ht": (dt_nv / tg_nv) if tg_nv > 0 else 0.0,
+                "in_shift": _is_on_shift(m_id, disp_nm)
             })
     else:
         for row in rt_nv:
@@ -4624,35 +4728,76 @@ def get_realtime_snapshot_for_ops():
             ratio = ratio_info.get("ratio", 0.0)
             tg_nv = parse_number(get_key_val(row, "target", "target ngày", "mục tiêu", default=0.0))
             if tg_nv <= 0:
-                tg_nv = (target_today * ratio) if ratio > 0 else (target_today / max(1, len(user_ratio_map) or len(rt_nv)))
-            full_nm = ten or ratio_info.get("name") or m_id
+                tg_nv = (target_today * ratio) if ratio > 0 else (target_today / default_div)
+            full_nm = _resolve_best_full_name(ten or ratio_info.get("name"), m_id)
+            disp_nm = shorten_staff_name_user(full_nm, m_id)
             staff_list.append({
-                "name": shorten_staff_name_user(full_nm, m_id),
+                "name": disp_nm,
                 "full_name": full_nm,
                 "ma_nv": m_id,
                 "sl": int(round(sl_nv)),
                 "dt": dt_nv,
                 "target": tg_nv,
-                "ht": (dt_nv / tg_nv) if tg_nv > 0 else 0.0
+                "missing": max(0.0, tg_nv - dt_nv),
+                "ht": (dt_nv / tg_nv) if tg_nv > 0 else 0.0,
+                "in_shift": _is_on_shift(m_id, disp_nm)
             })
 
     # Bổ sung nhân sự có trong Config_ThiDua nhưng hôm nay chưa có số (dt = 0)
     for uid_up, info in user_ratio_map.items():
         if uid_up not in seen_ids and info.get("ratio", 0.0) > 0:
-            full_nm = info.get("name") or uid_up
+            full_nm = _resolve_best_full_name(info.get("name"), uid_up)
+            disp_nm = shorten_staff_name_user(full_nm, uid_up)
             tg_nv = target_today * info["ratio"]
+            seen_ids.add(uid_up)
             staff_list.append({
-                "name": shorten_staff_name_user(full_nm, uid_up),
+                "name": disp_nm,
                 "full_name": full_nm,
                 "ma_nv": uid_up,
                 "sl": 0,
                 "dt": 0.0,
                 "target": tg_nv,
-                "ht": 0.0
+                "missing": tg_nv,
+                "ht": 0.0,
+                "in_shift": _is_on_shift(uid_up, disp_nm)
             })
 
+    # Bổ sung nhân sự ĐANG TRONG CA (từ lịch làm việc) nhưng chưa xuất hiện trong bảng số
+    for nm_w in shift_ctx["working_nv_list"]:
+        codes_w = re.findall(r"(\d{4,8})", nm_w)
+        c_w = codes_w[0] if codes_w else ""
+        if c_w and c_w.upper() in seen_ids:
+            continue
+        if not c_w:
+            # Kiểm tra tránh trùng theo tên
+            wnorm = _norm_staff_str(re.split(r"[-–_\s]", nm_w)[0])
+            if any(_norm_staff_str(re.split(r"[-–_\s]", s["name"])[0]) == wnorm for s in staff_list):
+                continue
+        ratio_info = user_ratio_map.get(c_w.upper(), {}) if c_w else {}
+        ratio = ratio_info.get("ratio", 0.0)
+        tg_nv = (target_today * ratio) if ratio > 0 else (target_today / default_div)
+        disp_nm = shorten_staff_name_user(nm_w, c_w or None)
+        if c_w:
+            seen_ids.add(c_w.upper())
+        staff_list.append({
+            "name": disp_nm,
+            "full_name": nm_w,
+            "ma_nv": c_w,
+            "sl": 0,
+            "dt": 0.0,
+            "target": tg_nv,
+            "missing": tg_nv,
+            "ht": 0.0,
+            "in_shift": True
+        })
+
     staff_list.sort(key=lambda x: x["dt"], reverse=True)
-    zero_staff = [s for s in staff_list if s["dt"] <= 0]
+    on_shift_staff = [s for s in staff_list if s["in_shift"]]
+    # Lọc nhân viên ĐANG TRONG CA yếu nhất (chưa có số hoặc < 75% mục tiêu ngày)
+    on_shift_weak = [s for s in on_shift_staff if s["dt"] <= 0 or (s["target"] > 0 and s["ht"] < 0.75)]
+    on_shift_weak.sort(key=lambda x: (x["dt"] > 0, x["ht"], x["dt"]))
+
+    zero_staff = [s for s in on_shift_staff if s["dt"] <= 0]
     neg_staff = [s for s in staff_list if s["dt"] < -0.5]
 
     # 4. Ngành hàng thi đua từ Data_ThiDua (chuẩn theo LK1)
@@ -4684,11 +4829,16 @@ def get_realtime_snapshot_for_ops():
         item = {
             "name": shorten_name(nganh),
             "unit_tag": "(SL)" if is_sl else "(DT)",
+            "is_sl": is_sl,
+            "actual": int(round(actual)) if is_sl else round(actual, 1),
+            "target": int(round(tg)) if is_sl else round(tg, 1),
             "ht_dk": ht_dk,
-            "mt_ngay": int(round(mt_ngay)) if mt_ngay >= 1 else (1 if mt_ngay > 0 else 0),
+            "mt_ngay": int(round(mt_ngay)) if is_sl else round(mt_ngay, 1),
             "unit": unit_txt,
-            "con_lai": int(round(con_lai))
+            "con_lai": int(round(con_lai)) if is_sl else round(con_lai, 1)
         }
+        if item["is_sl"] and item["mt_ngay"] == 0 and con_lai > 0:
+            item["mt_ngay"] = 1
         if 0.75 <= ht_dk < 1.0:
             near_target_td.append(item)
         elif ht_dk < 0.75:
@@ -4699,79 +4849,178 @@ def get_realtime_snapshot_for_ops():
 
     return {
         "now_str": now_str,
+        "shift_label": shift_ctx["shift_label"],
+        "shift_filtered": bool(shift_ctx["working_nv_list"]),
+        "on_shift_count": len(on_shift_staff),
         "rt_total": rt_total,
         "target_today": target_today,
         "ht_today": ht_today,
         "missing_today": max(0.0, target_today - rt_total),
         "top_staff": staff_list[:5],
         "all_staff": staff_list,
+        "on_shift_staff": on_shift_staff,
+        "on_shift_weak": on_shift_weak,
         "zero_staff": zero_staff,
         "neg_cats": neg_cats,
         "neg_staff": neg_staff,
         "near_target_td": near_target_td[:5],
-        "lagging_td": lagging_td[:4]
+        "lagging_td": lagging_td[:5]
     }
 
 
 def build_dayso_flex():
-    """Thẻ ĐẨY SỐ: Lọc nhanh nhóm thi đua sát đích 75-99% + nhân sự cần kèm + cảnh báo đơn âm."""
+    """
+    Thẻ ĐẨY SỐ:
+    - Ngành thi đua sát đích (75-99% DK) & ngành yếu (<75% DK) kèm rõ số lượng/doanh thu cần thêm.
+    - Chỉ lọc NHÂN VIÊN ĐANG TRONG CA LÀM VIỆC (Ca Sáng / Ca Chiều) đang yếu hoặc 0đ, ghi rõ Tên-Mã (vd: Dương-61169) và cần thêm bao nhiêu Tr.
+    - Bố cục từng dòng thoáng, có khoảng cách dễ đọc trên điện thoại.
+    """
     snap = get_realtime_snapshot_for_ops()
     body = []
 
+    def _fmt_td_val(val, is_sl):
+        if is_sl:
+            return f"{int(round(val))}"
+        return f"{val:.1f}".rstrip("0").rstrip(".")
+
+    def _build_td_row(t, accent_color):
+        act_s = _fmt_td_val(t["actual"], t["is_sl"])
+        tg_s = _fmt_td_val(t["target"], t["is_sl"])
+        rem_s = _fmt_td_val(t["con_lai"], t["is_sl"])
+        day_s = _fmt_td_val(t["mt_ngay"], t["is_sl"])
+        return {
+            "type": "box",
+            "layout": "horizontal",
+            "alignItems": "center",
+            "margin": "sm",
+            "spacing": "sm",
+            "contents": [
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "flex": 5,
+                    "contents": [
+                        {"type": "text", "text": f"• {t['name']} {t['unit_tag']}", "size": "xs", "weight": "bold", "color": "#0F172A", "wrap": True},
+                        {"type": "text", "text": f"Đạt {act_s}/{tg_s} {t['unit']} • Thiếu {rem_s} {t['unit']}", "size": "xxs", "color": "#64748B", "margin": "xs", "wrap": True}
+                    ]
+                },
+                {
+                    "type": "box",
+                    "layout": "vertical",
+                    "flex": 3,
+                    "alignItems": "flex-end",
+                    "contents": [
+                        {"type": "text", "text": f"{t['ht_dk']*100:.0f}% DK", "size": "xs", "weight": "bold", "color": accent_color, "align": "end"},
+                        {"type": "text", "text": f"Cần +{day_s} {t['unit']}/ngày", "size": "xxs", "weight": "bold", "color": "#334155", "align": "end", "margin": "xs"}
+                    ]
+                }
+            ]
+        }
+
+    # 1. Cảnh báo âm / trả hàng
     if snap["neg_cats"] or snap["neg_staff"]:
-        alerts = [f"• Ngành {c['name']}: {fmt_num(c['dt'])} Tr" for c in snap["neg_cats"][:3]]
-        alerts += [f"• NV {s['name']}: {fmt_num(s['dt'])} Tr" for s in snap["neg_staff"][:3]]
+        alert_items = [{"type": "text", "text": "🚨 CẢNH BÁO DOANH THU ÂM / TRẢ HÀNG", "size": "xxs", "weight": "bold", "color": "#B91C1C"}]
+        for c in snap["neg_cats"][:3]:
+            alert_items.append({"type": "text", "text": f"• Ngành {c['name']}: {fmt_num(c['dt'])} Tr", "size": "xs", "color": "#7F1D1D", "wrap": True, "margin": "xs"})
+        for s in snap["neg_staff"][:3]:
+            alert_items.append({"type": "text", "text": f"• {s['name']}: {fmt_num(s['dt'])} Tr", "size": "xs", "color": "#7F1D1D", "wrap": True, "margin": "xs"})
         body.append({
             "type": "box", "layout": "vertical", "backgroundColor": "#FEF2F2", "borderColor": "#FCA5A5", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "xs",
-            "contents": [
-                {"type": "text", "text": "🚨 CẢNH BÁO DOANH THU ÂM / TRẢ HÀNG", "size": "xxs", "weight": "bold", "color": "#B91C1C"},
-                {"type": "text", "text": "\n".join(alerts), "size": "xs", "color": "#7F1D1D", "wrap": True, "margin": "xs"}
-            ]
+            "contents": alert_items
         })
 
+    # 2. Ngành hàng thi đua sát đích (75-99% DK)
     if snap["near_target_td"]:
-        near_lines = [f"• {t['name']} {t['unit_tag']}: {t['ht_dk']*100:.0f}% DK → cần thêm ~{t['mt_ngay']} {t['unit']}/ngày" for t in snap["near_target_td"]]
+        near_items = [
+            {"type": "text", "text": "🔥 NGÀNH SÁT ĐÍCH (75%–99% DK — DỄ KÉO VỀ ĐÍCH)", "size": "xxs", "weight": "bold", "color": "#B45309", "wrap": True}
+        ]
+        for idx_t, t in enumerate(snap["near_target_td"]):
+            if idx_t > 0:
+                near_items.append({"type": "separator", "color": "#FDE68A", "margin": "sm"})
+            near_items.append(_build_td_row(t, "#D97706"))
         body.append({
             "type": "box", "layout": "vertical", "backgroundColor": "#FFFBEB", "borderColor": "#FDE68A", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
-            "contents": [
-                {"type": "text", "text": "🔥 NHÓM SÁT ĐÍCH (75%–99% DK — DỄ KÉO VỀ ĐÍCH NHẤT)", "size": "xxs", "weight": "bold", "color": "#B45309", "wrap": True},
-                {"type": "text", "text": "\n".join(near_lines), "size": "xs", "color": "#0F172A", "wrap": True, "margin": "xs"}
-            ]
+            "contents": near_items
         })
 
+    # 3. Ngành hàng thi đua đang yếu (<75% DK)
     if snap["lagging_td"]:
-        lag_lines = [f"• {t['name']} {t['unit_tag']}: {t['ht_dk']*100:.0f}% DK (cần {t['mt_ngay']} {t['unit']}/ngày)" for t in snap["lagging_td"]]
+        lag_items = [
+            {"type": "text", "text": "⚠️ NGÀNH THI ĐUA ĐANG YẾU (<75% DK — CẦN PUSH GẤP)", "size": "xxs", "weight": "bold", "color": "#DC2626", "wrap": True}
+        ]
+        for idx_t, t in enumerate(snap["lagging_td"]):
+            if idx_t > 0:
+                lag_items.append({"type": "separator", "color": "#E2E8F0", "margin": "sm"})
+            lag_items.append(_build_td_row(t, "#DC2626"))
         body.append({
             "type": "box", "layout": "vertical", "backgroundColor": "#F8FAFC", "borderColor": "#CBD5E1", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
-            "contents": [
-                {"type": "text", "text": "⚠️ NHÓM ĐANG CHẬM NHẤT (<75% DK)", "size": "xxs", "weight": "bold", "color": "#DC2626"},
-                {"type": "text", "text": "\n".join(lag_lines), "size": "xs", "color": "#334155", "wrap": True, "margin": "xs"}
-            ]
+            "contents": lag_items
         })
 
-    if snap["zero_staff"]:
-        z_names = ", ".join(s["name"] for s in snap["zero_staff"][:10])
-        if len(snap["zero_staff"]) > 10:
-            z_names += f" (+{len(snap['zero_staff'])-10})"
+    # 4. Nhân viên ĐANG TRONG CA yếu / chưa có số
+    weak_list = snap.get("on_shift_weak", [])
+    shift_lbl = snap.get("shift_label", "Ca hiện tại").upper()
+    if weak_list:
+        title_nv = (
+            f"👥 NHÂN VIÊN {shift_lbl} CẦN ĐẨY SỐ ({len(weak_list)}/{snap.get('on_shift_count', len(weak_list))} người trong ca)"
+            if snap.get("shift_filtered")
+            else f"👥 NHÂN VIÊN CẦN ĐẨY SỐ ({len(weak_list)} người)"
+        )
+        nv_items = [{"type": "text", "text": title_nv, "size": "xxs", "weight": "bold", "color": "#1D4ED8", "wrap": True}]
+        for idx_s, s in enumerate(weak_list[:10]):
+            if idx_s > 0:
+                nv_items.append({"type": "separator", "color": "#DBEAFE", "margin": "sm"})
+            is_zero = s["dt"] <= 0
+            dot = "🔴" if is_zero else "🟡"
+            ht_pct = int(round(s["ht"] * 100))
+            sub_txt = f"Chưa có số / MT {fmt_num(s['target'])} Tr" if is_zero else f"Đạt {fmt_num(s['dt'])} / {fmt_num(s['target'])} Tr ({ht_pct}%)"
+            miss_txt = f"Cần +{fmt_num(s['missing'])} Tr" if s["missing"] > 0 else "Sát đích"
+            nv_items.append({
+                "type": "box",
+                "layout": "horizontal",
+                "alignItems": "center",
+                "margin": "sm",
+                "spacing": "sm",
+                "contents": [
+                    {
+                        "type": "box",
+                        "layout": "vertical",
+                        "flex": 5,
+                        "contents": [
+                            {"type": "text", "text": f"{dot} {s['name']}", "size": "xs", "weight": "bold", "color": "#0F172A", "wrap": True},
+                            {"type": "text", "text": sub_txt, "size": "xxs", "color": "#64748B", "margin": "xs", "wrap": True}
+                        ]
+                    },
+                    {
+                        "type": "text",
+                        "text": miss_txt,
+                        "size": "xs",
+                        "weight": "bold",
+                        "color": "#DC2626" if is_zero else "#D97706",
+                        "align": "end",
+                        "flex": 3
+                    }
+                ]
+            })
+        if len(weak_list) > 10:
+            nv_items.append({"type": "text", "text": f"...và {len(weak_list) - 10} nhân viên khác đang trong ca.", "size": "xxs", "color": "#64748B", "margin": "sm"})
         body.append({
             "type": "box", "layout": "vertical", "backgroundColor": "#EFF6FF", "borderColor": "#BFDBFE", "borderWidth": "1px", "cornerRadius": "md", "paddingAll": "sm", "margin": "sm",
-            "contents": [
-                {"type": "text", "text": f"👥 NHÂN SỰ CHƯA CÓ SỐ HÔM NAY ({len(snap['zero_staff'])})", "size": "xxs", "weight": "bold", "color": "#1D4ED8"},
-                {"type": "text", "text": z_names, "size": "xs", "color": "#1E3A8A", "wrap": True, "margin": "xs"}
-            ]
+            "contents": nv_items
         })
 
     if not body:
-        body.append({"type": "text", "text": "🎉 Các nhóm thi đua và nhân sự đều đang giữ nhịp rất tốt!", "size": "xs", "color": "#15803D", "wrap": True})
+        body.append({"type": "text", "text": f"🎉 Các nhóm thi đua và toàn bộ nhân sự {snap.get('shift_label', '')} đều đang giữ nhịp rất tốt!", "size": "xs", "color": "#15803D", "wrap": True})
 
+    missing_hdr = f" • Thiếu {fmt_num(snap['missing_today'])} Tr" if snap["missing_today"] > 0 else " • Đã vượt MT!"
     return {
         "type": "bubble",
         "size": "mega",
         "header": {
             "type": "box", "layout": "vertical", "backgroundColor": "#DC2626", "paddingAll": "md",
             "contents": [
-                {"type": "text", "text": "🎯 TRỌNG TÂM ĐẨY SỐ NGAY", "weight": "bold", "size": "md", "color": "#FFFFFF", "align": "center"},
-                {"type": "text", "text": f"🕒 {snap['now_str']} • DTQĐ: {fmt_num(snap['rt_total'])}/{fmt_num(snap['target_today'])} Tr ({snap['ht_today']*100:.0f}%)", "size": "xxs", "color": "#FEE2E2", "align": "center", "margin": "xs", "wrap": True}
+                {"type": "text", "text": f"🎯 ĐẨY SỐ GẤP — {shift_lbl}", "weight": "bold", "size": "md", "color": "#FFFFFF", "align": "center"},
+                {"type": "text", "text": f"🕒 {snap['now_str']} • DTQĐ: {fmt_num(snap['rt_total'])}/{fmt_num(snap['target_today'])} Tr ({snap['ht_today']*100:.0f}%){missing_hdr}", "size": "xxs", "color": "#FEE2E2", "align": "center", "margin": "xs", "wrap": True}
             ]
         },
         "body": {"type": "box", "layout": "vertical", "paddingAll": "md", "contents": body}

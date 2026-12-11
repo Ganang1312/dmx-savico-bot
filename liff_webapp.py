@@ -454,23 +454,42 @@ LIFF_HTML_TEMPLATE = """<!DOCTYPE html>
         adhocWrap.innerHTML = '<div style="font-size:12px;color:var(--muted);text-align:center;padding:10px;">Hôm nay chưa có công việc giao thêm nào.</div>';
       } else {
         const groups = [], map = {};
+        const extractToken = (tid) => {
+          const parts = String(tid || '').split('_');
+          return (parts.length >= 3 && (parts[0] === 'all' || parts[0] === 'multi')) ? parts[1] : String(tid || '');
+        };
         rawAdhoc.forEach(r => {
-          if (!(r.task_name in map)) { map[r.task_name] = groups.length; groups.push({ title: r.task_name, created_at: r.created_at, items: [] }); }
-          groups[map[r.task_name]].items.push(r);
+          const tok = extractToken(r.task_id);
+          const lead = String(r.task_name || '').includes(' | ') ? String(r.task_name).split(' | ')[0].trim() : String(r.task_name || '');
+          const gKey = tok + '::' + lead;
+          if (!(gKey in map)) { map[gKey] = groups.length; groups.push({ token: tok, title: lead, created_at: r.created_at, items: [] }); }
+          groups[map[gKey]].items.push(r);
         });
         groups.forEach((g, idx) => {
           const gDone = g.items.filter(i => i.status === 'complete').length;
           const box = document.createElement('div');
           box.className = 'task-item' + (gDone === g.items.length ? ' done' : '');
           box.style.flexDirection = 'column'; box.style.alignItems = 'stretch';
+          const safeTitle = String(g.title || '').replace(/'/g, "\\'");
           let chipsHtml = '<div class="grid-2">';
           g.items.forEach(item => {
             const comp = item.status === 'complete';
             const timeLabel = comp && item.completed_at ? ` • ${item.completed_at}` : '';
-            chipsHtml += `<button class="chip-btn ${comp ? 'done' : ''}" ${comp ? 'disabled' : `onclick="toggleAdhocTask('${item.task_id}', 'complete')"`}><span>${comp ? '✓' : '⏳'} ${item.assignee}${timeLabel}</span></button>`;
+            const subLabel = String(item.task_name || '').includes(' | ') ? `<b style="color:#0284c7;">${String(item.task_name).split(' | ').slice(1).join(' | ')}:</b> ` : '';
+            const safeAssignee = String(item.assignee || '').replace(/'/g, "\\'");
+            chipsHtml += `<div style="display:flex;gap:4px;align-items:stretch;">`
+              + `<button class="chip-btn ${comp ? 'done' : ''}" style="flex:1;min-width:0;" ${comp ? 'disabled' : `onclick="toggleAdhocTask('${item.task_id}', 'complete')"`}><span>${comp ? '✓' : '⏳'} ${subLabel}${item.assignee}${timeLabel}</span></button>`
+              + `<button title="Xoá riêng lượt này" onclick="deleteAdhocRow('${item.task_id}', '${safeAssignee}')" style="border:1px solid #fecaca;background:#fef2f2;color:#dc2626;border-radius:8px;padding:0 7px;font-size:11px;font-weight:700;cursor:pointer;">✕</button>`
+              + `</div>`;
           });
           chipsHtml += '</div>';
-          box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;"><div class="task-name">${idx + 1}. ${g.title}</div><span class="badge ${gDone === g.items.length ? 'green' : ''}">${gDone}/${g.items.length}</span></div><div style="font-size:11px;color:var(--muted);margin-top:2px;">🕒 Giao lúc: ${g.created_at || '--:--'} (Chạm tên để đánh dấu Hoàn tất)</div>${chipsHtml}`;
+          box.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">`
+            + `<div class="task-name" style="flex:1;">${idx + 1}. ${g.title}</div>`
+            + `<span class="badge ${gDone === g.items.length ? 'green' : ''}">${gDone}/${g.items.length}</span>`
+            + `<button onclick="deleteAdhocGroup('${g.token}', '${safeTitle}')" style="border:1px solid #fecaca;background:#fef2f2;color:#dc2626;border-radius:8px;padding:3px 8px;font-size:11px;font-weight:700;cursor:pointer;">🗑️ Xoá</button>`
+            + `</div>`
+            + `<div style="font-size:11px;color:var(--muted);margin-top:2px;">🕒 Giao lúc: ${g.created_at || '--:--'} • Mã: <b>${g.token}</b></div>`
+            + chipsHtml;
           adhocWrap.appendChild(box);
         });
       }
@@ -618,8 +637,21 @@ LIFF_HTML_TEMPLATE = """<!DOCTYPE html>
       else showToast('❌ ' + (out.error || 'Lỗi giao việc'));
     }
     async function cancelLatestTask() {
+      if (!confirm('Xoá đợt giao việc gần nhất trong hôm nay?')) return;
       const out = await postJson('/api/liff/cancel-latest-task', { group_id: GROUP_ID });
-      showToast(out.ok ? `🗑 Đã hủy (${out.removed} mục)!` : '⚠️ ' + (out.error || 'Không có việc để hủy'));
+      showToast(out.ok ? `🗑️ Đã xoá (${out.removed} mục)!` : '⚠️ ' + (out.error || 'Không có việc để xoá'));
+      if (out.ok) loadState();
+    }
+    async function deleteAdhocGroup(token, title) {
+      if (!confirm(`Xoá toàn bộ việc "${title}" (Mã: ${token})?`)) return;
+      const out = await postJson('/api/liff/delete-adhoc-task', { group_id: GROUP_ID, token });
+      showToast(out.ok ? `🗑️ Đã xoá "${title}" (${out.removed} lượt)!` : '⚠️ ' + (out.error || 'Không xoá được việc'));
+      if (out.ok) loadState();
+    }
+    async function deleteAdhocRow(taskId, assignee) {
+      if (!confirm(`Xoá riêng lượt giao cho "${assignee}"?`)) return;
+      const out = await postJson('/api/liff/delete-adhoc-task', { group_id: GROUP_ID, task_id: taskId });
+      showToast(out.ok ? `🗑️ Đã bỏ "${assignee}" khỏi đầu việc!` : '⚠️ ' + (out.error || 'Không xoá được'));
       if (out.ok) loadState();
     }
     async function submitHandover() {

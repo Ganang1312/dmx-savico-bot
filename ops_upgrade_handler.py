@@ -1,3 +1,4 @@
+import re
 # -*- coding: utf-8 -*-
 """
 Module nâng cấp vận hành toàn diện cho Bot ĐMX Savico:
@@ -292,12 +293,59 @@ def get_pending_summary(group_id):
     }
 
 
+def _get_current_shift_staff_sets(now_vn):
+    """Lấy tập mã NV và tên chuẩn của nhân sự (NV + PG) ĐANG TRONG CA hiện tại."""
+    is_morning = (now_vn.hour < 14) or (now_vn.hour == 14 and now_vn.minute < 30)
+    session_key = 'ansang' if is_morning else 'anchieu'
+    shift_label = 'Ca Sáng' if is_morning else 'Ca Chiều'
+    codes, names = set(), set()
+    has_sched = False
+    try:
+        from meal_handler import get_working_staff, normalize_person_key
+        w = get_working_staff(session_key) or {}
+        combined = (w.get('NV', []) or []) + (w.get('PG', []) or [])
+        if combined:
+            has_sched = True
+            for nm in combined:
+                s = str(nm).strip()
+                for c in re.findall(r"(\d{4,8})", s):
+                    codes.add(c)
+                first = re.split(r"[-–_\s]", s)[0].strip()
+                if len(first) >= 2:
+                    names.add(normalize_person_key(first))
+    except Exception as e:
+        print(f"[pending_reminder shift] {e}")
+    return shift_label, has_sched, codes, names
+
+
+def _person_in_shift(person_str, has_sched, codes, names):
+    if not has_sched:
+        return True
+    s = str(person_str or "").strip()
+    for c in re.findall(r"(\d{4,8})", s):
+        if c in codes:
+            return True
+    try:
+        from meal_handler import normalize_person_key
+        first = re.split(r"[-–_\s]", s)[0].strip()
+        if first and normalize_person_key(first) in names:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def build_pending_reminder_flex(group_id, liff_url=None):
-    """Tạo thẻ nhắc việc còn tồn — chỉ liệt kê những người/mục CHƯA xong."""
+    """
+    Tạo thẻ nhắc việc còn tồn trực quan, có cách dòng thoáng:
+    - Tách rõ người ĐANG TRONG CA (cần đôn đốc ngay) và người ca khác/nghỉ.
+    - Giữ đầy đủ Tên-Mã (vd: Dương-61169) để không nhầm người trùng tên.
+    """
     now = _now_vn()
     data = get_pending_summary(group_id)
-    shift_label = "Ca Sáng" if data['shift_type'] == 'sang' else "Ca Chiều"
+    shift_label_chk = "Ca Sáng" if data['shift_type'] == 'sang' else "Ca Chiều"
     vs_label = "Ca Sáng" if data['vs_session'] == 'vesinh_sang' else "Ca Chiều"
+    cur_shift_lbl, has_sched, shift_codes, shift_names = _get_current_shift_staff_sets(now)
 
     total_pending = (
         len(data['shift_pending'])
@@ -322,31 +370,57 @@ def build_pending_reminder_flex(group_id, liff_url=None):
             ]
         })
     else:
-        # 1. Checklist kho
-        if data['shift_pending']:
-            body.append({
-                "type": "box",
-                "layout": "vertical",
-                "backgroundColor": "#FEF2F2",
-                "borderColor": "#FECACA",
-                "borderWidth": "1px",
-                "cornerRadius": "md",
-                "paddingAll": "sm",
-                "margin": "xs",
-                "contents": [
-                    {"type": "text", "text": f"📦 CHECKLIST {shift_label.upper()} CHƯA XONG ({len(data['shift_pending'])})", "size": "xxs", "weight": "bold", "color": "#B91C1C"},
-                    {"type": "text", "text": "\n".join(data['shift_pending'][:8]), "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"}
-                ]
-            })
-
-        # 2. Việc giao thêm
+        # 1. Việc giao thêm chưa xong (ưu tiên đặt đầu vì nút nằm ngay trên bảng việc giao thêm)
         if data['adhoc_pending_by_task']:
-            adhoc_lines = []
-            for tname, people in list(data['adhoc_pending_by_task'].items())[:6]:
-                short_people = ", ".join(p.split('-')[0].strip() for p in people[:8])
-                if len(people) > 8:
-                    short_people += f" (+{len(people)-8} người)"
-                adhoc_lines.append(f"• {tname}:\n  👉 {short_people}")
+            adhoc_items = [
+                {
+                    "type": "text",
+                    "text": f"📌 VIỆC GIAO THÊM CHƯA XONG — {cur_shift_lbl.upper()}",
+                    "size": "xxs",
+                    "weight": "bold",
+                    "color": "#B45309",
+                    "wrap": True
+                }
+            ]
+            for idx_t, (tname, people) in enumerate(list(data['adhoc_pending_by_task'].items())[:6]):
+                if idx_t > 0:
+                    adhoc_items.append({"type": "separator", "color": "#FDE68A", "margin": "sm"})
+                in_shift_p = [p for p in people if _person_in_shift(p, has_sched, shift_codes, shift_names)]
+                off_shift_p = [p for p in people if p not in in_shift_p]
+
+                adhoc_items.append({
+                    "type": "text",
+                    "text": f"• {tname} ({len(people)} lượt)",
+                    "size": "xs",
+                    "weight": "bold",
+                    "color": "#0F172A",
+                    "wrap": True,
+                    "margin": "sm"
+                })
+                if in_shift_p:
+                    # Hiển thị rõ Tên-Mã (vd: Dương-61169), tối đa 2 người/dòng cho thoáng mắt
+                    shown = in_shift_p[:10]
+                    rows_txt = ["   • ".join(shown[i:i+2]) for i in range(0, len(shown), 2)]
+                    if len(in_shift_p) > 10:
+                        rows_txt.append(f"(+{len(in_shift_p)-10} người khác đang trong ca)")
+                    prefix_lbl = f"🔴 Đang {cur_shift_lbl} chưa xong ({len(in_shift_p)}):" if has_sched else f"👉 Chưa xong ({len(in_shift_p)}):"
+                    adhoc_items.append({
+                        "type": "text",
+                        "text": prefix_lbl + "\n" + "\n".join("  " + ln for ln in rows_txt),
+                        "size": "xs",
+                        "color": "#B91C1C" if has_sched else "#1E293B",
+                        "wrap": True,
+                        "margin": "xs"
+                    })
+                if off_shift_p:
+                    adhoc_items.append({
+                        "type": "text",
+                        "text": f"⚪ Ca khác / Nghỉ ({len(off_shift_p)} người): " + ", ".join(off_shift_p[:5]) + (f" (+{len(off_shift_p)-5})" if len(off_shift_p) > 5 else ""),
+                        "size": "xxs",
+                        "color": "#64748B",
+                        "wrap": True,
+                        "margin": "xs"
+                    })
             body.append({
                 "type": "box",
                 "layout": "vertical",
@@ -355,18 +429,39 @@ def build_pending_reminder_flex(group_id, liff_url=None):
                 "borderWidth": "1px",
                 "cornerRadius": "md",
                 "paddingAll": "sm",
-                "margin": "sm",
-                "contents": [
-                    {"type": "text", "text": f"📌 VIỆC GIAO THÊM CHƯA XONG ({sum(len(v) for v in data['adhoc_pending_by_task'].values())} lượt)", "size": "xxs", "weight": "bold", "color": "#B45309"},
-                    {"type": "text", "text": "\n".join(adhoc_lines), "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"}
-                ]
+                "margin": "xs",
+                "contents": adhoc_items
             })
 
-        # 3. Vệ sinh
+        # 2. Checklist kho ca hiện tại
+        if data['shift_pending']:
+            chk_items = [
+                {"type": "text", "text": f"📦 CHECKLIST {shift_label_chk.upper()} CHƯA XONG ({len(data['shift_pending'])})", "size": "xxs", "weight": "bold", "color": "#B91C1C"}
+            ]
+            for line_c in data['shift_pending'][:8]:
+                chk_items.append({"type": "text", "text": line_c, "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"})
+            body.append({
+                "type": "box",
+                "layout": "vertical",
+                "backgroundColor": "#FEF2F2",
+                "borderColor": "#FECACA",
+                "borderWidth": "1px",
+                "cornerRadius": "md",
+                "paddingAll": "sm",
+                "margin": "sm",
+                "contents": chk_items
+            })
+
+        # 3. Vệ sinh ca hiện tại
         if data['vs_pending']:
-            vs_names = ", ".join(data['vs_pending'][:10])
+            vs_items = [
+                {"type": "text", "text": f"🧹 VỆ SINH {vs_label.upper()} CHƯA BẤM ({len(data['vs_pending'])})", "size": "xxs", "weight": "bold", "color": "#0F766E"}
+            ]
+            shown_vs = data['vs_pending'][:10]
+            for i in range(0, len(shown_vs), 2):
+                vs_items.append({"type": "text", "text": "  " + "   • ".join(shown_vs[i:i+2]), "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"})
             if len(data['vs_pending']) > 10:
-                vs_names += f" (+{len(data['vs_pending'])-10} người)"
+                vs_items.append({"type": "text", "text": f"  (+{len(data['vs_pending'])-10} người khác)", "size": "xxs", "color": "#64748B", "margin": "xs"})
             body.append({
                 "type": "box",
                 "layout": "vertical",
@@ -376,15 +471,16 @@ def build_pending_reminder_flex(group_id, liff_url=None):
                 "cornerRadius": "md",
                 "paddingAll": "sm",
                 "margin": "sm",
-                "contents": [
-                    {"type": "text", "text": f"🧹 VỆ SINH {vs_label.upper()} CHƯA BẤM ({len(data['vs_pending'])})", "size": "xxs", "weight": "bold", "color": "#0F766E"},
-                    {"type": "text", "text": f"👉 {vs_names}", "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"}
-                ]
+                "contents": vs_items
             })
 
         # 4. Bàn giao ca
         if data['open_handovers']:
-            ho_lines = [f"• {h['content']} ({h['created_by']} - {h['created_at']})" for h in data['open_handovers'][:5]]
+            ho_items = [
+                {"type": "text", "text": f"📝 BÀN GIAO CA CHƯA XỬ LÝ ({len(data['open_handovers'])})", "size": "xxs", "weight": "bold", "color": "#6D28D9"}
+            ]
+            for h in data['open_handovers'][:5]:
+                ho_items.append({"type": "text", "text": f"• {h['content']} ({h['created_by']} - {h['created_at']})", "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"})
             body.append({
                 "type": "box",
                 "layout": "vertical",
@@ -394,15 +490,12 @@ def build_pending_reminder_flex(group_id, liff_url=None):
                 "cornerRadius": "md",
                 "paddingAll": "sm",
                 "margin": "sm",
-                "contents": [
-                    {"type": "text", "text": f"📝 BÀN GIAO CA CHƯA XỬ LÝ ({len(data['open_handovers'])})", "size": "xxs", "weight": "bold", "color": "#6D28D9"},
-                    {"type": "text", "text": "\n".join(ho_lines), "size": "xs", "color": "#1E293B", "wrap": True, "margin": "xs"}
-                ]
+                "contents": ho_items
             })
 
     footer_btns = [
-        _menu_btn("📦 Mở Checklist", cmd="KHO", color="#0284C7"),
-        _menu_btn("🧹 Mở Vệ sinh", cmd="VESINH", color="#0D9488"),
+        _menu_btn("📦 Checklist", cmd="KHO", color="#0284C7"),
+        _menu_btn("🧹 Vệ sinh", cmd="VESINH", color="#0D9488"),
     ]
     footer_contents = [{"type": "box", "layout": "horizontal", "spacing": "xs", "contents": footer_btns}]
     if liff_url:
@@ -417,7 +510,7 @@ def build_pending_reminder_flex(group_id, liff_url=None):
             "backgroundColor": "#16A34A" if total_pending == 0 else "#D97706",
             "paddingAll": "md",
             "contents": [
-                {"type": "text", "text": "🔔 TỔNG HỢP VIỆC CÒN TỒN", "weight": "bold", "size": "md", "color": "#FFFFFF", "align": "center"},
+                {"type": "text", "text": f"🔔 NHẮC VIỆC CHƯA XONG — {cur_shift_lbl.upper()}", "weight": "bold", "size": "md", "color": "#FFFFFF", "align": "center", "wrap": True},
                 {"type": "text", "text": f"🕒 {now.strftime('%H:%M • %d/%m/%Y')}  •  Còn {total_pending} mục cần xử lý", "size": "xxs", "color": "#FEF3C7", "align": "center", "margin": "xs"}
             ]
         },

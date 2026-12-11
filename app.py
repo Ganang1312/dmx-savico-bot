@@ -39,7 +39,7 @@ from flex_handler import (
     add_adhoc_tasks, generate_adhoc_flex, update_adhoc_task_status,
     add_all_adhoc_tasks, generate_all_adhoc_flex, register_group_member,
     add_multi_adhoc_tasks, generate_multi_adhoc_flex,
-    find_latest_task_token, cancel_task_group,
+    find_latest_task_token, cancel_task_group, find_task_token_by_stt, delete_single_adhoc_task_row,
     get_active_group_checklist_shift, generate_combined_work_flex, generate_today_adhoc_flex,
     send_initial_checklist, get_checklist_message,
     is_work_command, parse_work_command, plan_assignments, resolve_mentions
@@ -941,6 +941,24 @@ def api_cancel_latest_task():
         return jsonify({'ok': False, 'error': str(e)}), 500
 
 
+@app.route('/api/liff/delete-adhoc-task', methods=['POST'])
+def api_delete_adhoc_task():
+    try:
+        body = request.get_json(force=True) or {}
+        group_id = _resolve_liff_group_id(body.get('group_id'))
+        token = str(body.get('token') or '').strip()
+        task_id = str(body.get('task_id') or '').strip()
+        if task_id:
+            removed, del_name, del_assignee = delete_single_adhoc_task_row(group_id, task_id)
+            return jsonify({'ok': removed > 0, 'removed': removed, 'task_name': del_name, 'assignee': del_assignee})
+        if token:
+            removed, names = cancel_task_group(group_id, token)
+            return jsonify({'ok': removed > 0, 'removed': removed, 'token': token, 'names': names})
+        return jsonify({'ok': False, 'error': 'Thiếu mã công việc cần xoá.'}), 400
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
 @app.route('/api/liff/toggle-meal', methods=['POST'])
 def api_toggle_meal():
     try:
@@ -1618,40 +1636,78 @@ def handle_message(event):
                 text="❌ Gặp lỗi khi xử lý giao việc."))
         return
 
-    # 0b. Hủy việc đã giao
-    _parts = user_message.split()
+    # 0b. Hủy / Xoá việc đã giao (CHỈ DÀNH RIÊNG CHO ADMIN_USER_ID)
+    import unicodedata as _ud
+    _norm_del_msg = _ud.normalize('NFC', user_message)
+    _parts = _norm_del_msg.split()
     if (len(_parts) >= 2
-            and _parts[0].upper() in ('HỦY', 'HUY', 'XÓA', 'XOA')
+            and _parts[0].upper() in ('HỦY', 'HUỶ', 'HUY', 'XÓA', 'XOÁ', 'XOA')
             and _parts[1].upper() in ('VIỆC', 'VIEC', 'TASK')):
-        group_id = event_group_id
+        if not is_admin_only(user_id):
+            reply_with_auto_shift(
+                event.reply_token,
+                TextSendMessage(text="🔒 Chỉ Quản lý mới có quyền xoá công việc."),
+                group_id=event_group_id
+            )
+            return
+        group_id = event_group_id or os.environ.get('EMPLOYEE_GROUP_ID') or MAIN_CHECKLIST_GROUP_ID
         if not group_id:
             line_bot_api.reply_message(event.reply_token, TextSendMessage(
-                text="⚠️ Lệnh hủy chỉ dùng được trong nhóm chat."))
+                text="⚠️ Chưa xác định được nhóm công việc cần xoá."))
             return
         try:
-            token_arg = _parts[2].strip() if len(_parts) >= 3 else None
-            if token_arg:
-                token, label, count = token_arg, "(chỉ định theo mã)", 0
+            arg_raw = " ".join(_parts[2:]).strip() if len(_parts) >= 3 else ""
+            arg_up = arg_raw.upper()
+            token = None
+            if not arg_raw or arg_up in ('CUỐI', 'CUOI', 'LAST', 'VỪA GIAO', 'VUA GIAO', 'MỚI NHẤT', 'MOI NHAT', 'GẦN NHẤT', 'GAN NHAT'):
+                token, _, _ = find_latest_task_token(group_id)
+            elif arg_raw.isdigit() and 1 <= int(arg_raw) <= 99:
+                token, _ = find_task_token_by_stt(group_id, int(arg_raw))
+                if not token:
+                    reply_with_auto_shift(event.reply_token, TextSendMessage(
+                        text=f"⚠️ Không tìm thấy công việc số {arg_raw} trong bảng hôm nay."), group_id=group_id)
+                    return
             else:
-                token, label, count = find_latest_task_token(group_id)
+                token = _parts[2].strip()
 
             if not token:
                 reply_with_auto_shift(event.reply_token, TextSendMessage(
-                    text="Hôm nay chưa có việc nào được giao để hủy."), group_id=group_id)
+                    text="ℹ️ Hôm nay chưa có công việc giao thêm nào để xoá."), group_id=group_id)
                 return
 
             removed, ten_viec = cancel_task_group(group_id, token)
             if removed:
-                ds = ", ".join(ten_viec[:3])
-                reply_with_auto_shift(event.reply_token, TextSendMessage(
-                    text=f"🗑 Đã hủy {removed} dòng việc.\nMã nhóm: {token}\nViệc: {ds}"), group_id=group_id)
+                # Hiển thị gọn tên việc chính (nếu phân nhánh lấy phần trước dấu '|')
+                clean_titles = []
+                for tv in ten_viec:
+                    lead = tv.split(' | ', 1)[0].strip() if ' | ' in tv else tv.strip()
+                    if lead and lead not in clean_titles:
+                        clean_titles.append(lead)
+                ds = ", ".join(clean_titles[:3]) or ", ".join(ten_viec[:3])
+                updated_flex = generate_today_adhoc_flex(group_id)
+                confirm_txt = f"🗑️ Đã xoá việc: {ds}\n• Mã: {token} ({removed} lượt giao)"
+                if updated_flex:
+                    reply_with_auto_shift(
+                        event.reply_token,
+                        [
+                            TextSendMessage(text=confirm_txt),
+                            FlexSendMessage(alt_text="📋 Bảng công việc giao thêm", contents=updated_flex)
+                        ],
+                        group_id=group_id
+                    )
+                else:
+                    reply_with_auto_shift(
+                        event.reply_token,
+                        TextSendMessage(text=confirm_txt + "\n✨ Hiện không còn việc giao thêm nào trong hôm nay."),
+                        group_id=group_id
+                    )
             else:
                 reply_with_auto_shift(event.reply_token, TextSendMessage(
-                    text=f"Không tìm thấy việc nào khớp mã {token} để hủy."), group_id=group_id)
+                    text=f"⚠️ Không tìm thấy việc nào khớp “{arg_raw or token}” để xoá.\n💡 Cách dùng: `xoa viec cuoi`, `xoa viec 1`, hoặc `xoa viec <Mã 6 ký tự>`."), group_id=group_id)
         except Exception as e:
-            print(f"Lỗi khi hủy việc: {e}")
+            print(f"Lỗi khi xoá việc: {e}")
             line_bot_api.reply_message(event.reply_token, TextSendMessage(
-                text="❌ Gặp lỗi khi hủy việc."))
+                text="❌ Gặp lỗi khi xoá việc."))
         return
 
     # 0c. Lệnh nạp mã giảm giá

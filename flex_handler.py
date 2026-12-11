@@ -856,9 +856,11 @@ def cancel_task_group(group_id, token):
             r_gid = str(r[i_gid]).strip()
             r_date = str(r[i_date]).strip()
             tid = str(r[i_tid]).strip()
+            tok_low = str(token).strip().lower()
+            tid_low = tid.lower()
             hit = ((not target_gid or r_gid == target_gid) and _is_date_today(r_date, today_str)
-                   and (tid == token or tid.startswith(token + "_")
-                        or task_group_token(tid) == token))
+                   and (tid_low == tok_low or tid_low.startswith(tok_low + "_")
+                        or task_group_token(tid).lower() == tok_low))
             if hit:
                 removed += 1
                 if len(r) > i_name and r[i_name] not in names:
@@ -876,6 +878,78 @@ def cancel_task_group(group_id, token):
     except Exception as e:
         print(f"Lỗi hủy nhóm việc: {e}")
         return (0, [])
+
+
+def find_task_token_by_stt(group_id, stt_num):
+    """Tìm mã nhóm việc (token) theo số thứ tự 1-based đang hiển thị trên bảng công việc hôm nay."""
+    if not group_id or not stt_num or int(stt_num) < 1:
+        return (None, None)
+    try:
+        tasks_data = get_adhoc_tasks_for_group_today(group_id)
+        if not tasks_data:
+            return (None, None)
+        ordered = []
+        seen = set()
+        for rec in tasks_data:
+            tid = str(rec.get('task_id', ''))
+            tname = str(rec.get('task_name', 'Công việc phát sinh')).strip()
+            tok = task_group_token(tid)
+            parent = tname.split(' | ', 1)[0].strip() if ' | ' in tname else tname
+            if parent in ("Việc phát sinh", ""):
+                parent = tname.split(' | ', 1)[-1].strip() if ' | ' in tname else tname
+            gkey = (tok, parent)
+            if gkey not in seen:
+                seen.add(gkey)
+                ordered.append((tok, parent))
+        idx = int(stt_num) - 1
+        if 0 <= idx < len(ordered):
+            return ordered[idx]
+        return (None, None)
+    except Exception as e:
+        print(f"Lỗi tìm mã việc theo STT {stt_num}: {e}")
+        return (None, None)
+
+
+def delete_single_adhoc_task_row(group_id, task_id):
+    """Xoá lẻ 1 dòng việc (1 người nhận hoặc 1 nhánh con) trong HÔM NAY và đồng bộ Google Sheets."""
+    if not group_id or not task_id:
+        return (0, '', '')
+    try:
+        all_values, idx = _adhoc_layout()
+        if not all_values:
+            return (0, '', '')
+        cols = _get_adhoc_col_indices(all_values[0])
+        i_gid, i_date, i_tid, i_name = idx
+        i_assignee = cols.get('assignee', 2)
+        today_str = datetime.now(pytz.timezone('Asia/Ho_Chi_Minh')).strftime('%Y-%m-%d')
+        target_gid = str(group_id).strip()
+        target_tid = str(task_id).strip()
+
+        keep, removed, del_name, del_assignee = [], 0, '', ''
+        for r in all_values[1:]:
+            if len(r) <= max(i_gid, i_date, i_tid):
+                keep.append(list(r))
+                continue
+            r_gid = str(r[i_gid]).strip()
+            r_date = str(r[i_date]).strip()
+            tid = str(r[i_tid]).strip()
+            if (not target_gid or r_gid == target_gid) and _is_date_today(r_date, today_str) and tid == target_tid:
+                removed += 1
+                del_name = str(r[i_name]) if len(r) > i_name else ''
+                del_assignee = str(r[i_assignee]) if len(r) > i_assignee else ''
+            else:
+                keep.append(list(r))
+
+        if removed == 0:
+            return (0, '', '')
+
+        headers = list(all_values[0])
+        set_cached_values(WORKSHEET_ADHOC_TASKS, [headers] + keep)
+        sync_table_to_sheet_bg(WORKSHEET_ADHOC_TASKS, create_headers=ADHOC_HEADERS, clear_tail=True)
+        return (removed, del_name, del_assignee)
+    except Exception as e:
+        print(f"Lỗi xoá dòng việc lẻ {task_id}: {e}")
+        return (0, '', '')
 
 
 def update_adhoc_task_status(group_id, task_id, target_status, completed_by):
