@@ -4871,48 +4871,56 @@ def get_realtime_snapshot_for_ops():
     }
 
 
-def _mini_progress_box(pct_val, color_hex, sub_label=None):
-    """Tạo thanh tiến độ mini bo tròn kèm số % và mũi tên ▾ (tương thích 100% LINE Flex)."""
+def _inline_progress_bar(pct_val, color_hex, label_txt, flex_val=3):
+    """Thanh tiến độ 1 dòng siêu gọn: [thanh màu] + nhãn % hoặc đạt/MT nằm ngang cùng 1 hàng."""
     clamped = max(0, min(100, int(round(pct_val))))
-    pct_txt = f"{int(round(pct_val))}%"
-    # LINE Flex yêu cầu width > 0%; dùng tối thiểu 3% khi >0 và 0% thì ẩn thanh fill
-    track_contents = []
-    if clamped > 0:
-        track_contents.append({
+    track_contents = (
+        [{
             "type": "box",
             "layout": "vertical",
-            "width": f"{max(4, clamped)}%",
-            "height": "6px",
+            "width": f"{max(6, clamped)}%",
+            "height": "5px",
             "backgroundColor": color_hex,
-            "cornerRadius": "4px",
+            "cornerRadius": "3px",
             "contents": [{"type": "filler"}]
-        })
-    else:
-        track_contents.append({"type": "filler"})
-
-    items = [
-        {"type": "text", "text": pct_txt, "size": "xs", "weight": "bold", "color": color_hex, "align": "center"},
-        {"type": "text", "text": "▾", "size": "xxs", "color": "#94A3B8", "align": "center", "margin": "none"},
-        {
-            "type": "box",
-            "layout": "horizontal",
-            "width": "100%",
-            "height": "6px",
-            "backgroundColor": "#E2E8F0",
-            "cornerRadius": "4px",
-            "contents": track_contents
-        }
-    ]
-    if sub_label:
-        items.append({"type": "text", "text": sub_label, "size": "xxs", "color": "#64748B", "align": "center", "margin": "xs"})
-    return {"type": "box", "layout": "vertical", "flex": 3, "alignItems": "center", "spacing": "none", "contents": items}
+        }]
+        if clamped > 0 else [{"type": "filler"}]
+    )
+    return {
+        "type": "box",
+        "layout": "horizontal",
+        "flex": flex_val,
+        "alignItems": "center",
+        "spacing": "xs",
+        "contents": [
+            {
+                "type": "box",
+                "layout": "horizontal",
+                "flex": 1,
+                "height": "5px",
+                "backgroundColor": "#E2E8F0",
+                "cornerRadius": "3px",
+                "contents": track_contents
+            },
+            {
+                "type": "text",
+                "text": label_txt,
+                "size": "xxs",
+                "weight": "bold",
+                "color": color_hex,
+                "flex": 0,
+                "align": "end",
+                "wrap": False
+            }
+        ]
+    }
 
 
 def build_dayso_flex():
     """
-    Thẻ ĐẨY SỐ v2 (Carousel 2 thẻ vuốt ngang siêu gọn):
-    - Thẻ 1: Ngành hàng thi đua sát đích (75-99% DK) & đang yếu (<75% DK) dạng bảng 3 cột kèm thanh tiến độ mini.
-    - Thẻ 2: Nhân sự ĐANG TRỰC CA hiện tại cần đẩy số (khớp đúng mã NV) kèm thanh tiến độ mini & số Tr cần thêm.
+    Thẻ ĐẨY SỐ v3 (Carousel 2 thẻ siêu gọn — MỖI MỤC ĐÚNG 1 DÒNG):
+    - Thẻ 1: Ngành hàng sát đích & đang yếu (Ngành | Thanh tiến độ + %DK | +Cần/ngày) — đúng 1 dòng/ngành.
+    - Thẻ 2: Nhân sự đang trực ca cần đẩy số (Tên-Mã | Thanh tiến độ + Đạt/MT | +Thiếu) — đúng 1 dòng/người.
     """
     snap = get_realtime_snapshot_for_ops()
     shift_lbl = snap.get("shift_label", "Ca hiện tại").upper()
@@ -4924,28 +4932,31 @@ def build_dayso_flex():
             v_int = 1
         return f"+{v_int} {unit}"
 
+    def _compact_cat_name(name):
+        s = re.sub(r"\s*\([^)]*\)", "", str(name or "")).strip()
+        return s or str(name or "")
+
     # --------------------------------------------------------------------------
-    # THẺ 1: NGÀNH HÀNG ĐẨY SỐ
+    # THẺ 1: NGÀNH HÀNG ĐẨY SỐ (1 dòng / ngành)
     # --------------------------------------------------------------------------
     b1_body = []
 
-    # Dải cảnh báo âm gọn 1 dòng
     if snap["neg_cats"] or snap["neg_staff"]:
-        neg_parts = [f"{c['name']} {fmt_num(c['dt'])} Tr" for c in snap["neg_cats"][:2]]
-        neg_parts += [f"{s['name']} {fmt_num(s['dt'])} Tr" for s in snap["neg_staff"][:2]]
+        neg_parts = [f"{_compact_cat_name(c['name'])} {fmt_num(c['dt'])}Tr" for c in snap["neg_cats"][:2]]
+        neg_parts += [f"{s['name']} {fmt_num(s['dt'])}Tr" for s in snap["neg_staff"][:2]]
         b1_body.append({
             "type": "box",
             "layout": "vertical",
             "backgroundColor": "#FEF2F2",
             "borderColor": "#FECACA",
             "borderWidth": "1px",
-            "cornerRadius": "md",
-            "paddingAll": "xs",
+            "cornerRadius": "sm",
+            "paddingTop": "4px",
+            "paddingBottom": "4px",
             "paddingStart": "8px",
             "paddingEnd": "8px",
-            "margin": "none",
             "contents": [
-                {"type": "text", "text": "🚨 Âm: " + "  •  ".join(neg_parts), "size": "xxs", "weight": "bold", "color": "#B91C1C", "wrap": True}
+                {"type": "text", "text": "🚨 Âm: " + " • ".join(neg_parts), "size": "xxs", "weight": "bold", "color": "#B91C1C", "wrap": False}
             ]
         })
 
@@ -4955,53 +4966,44 @@ def build_dayso_flex():
                 "type": "box",
                 "layout": "horizontal",
                 "margin": top_margin,
+                "alignItems": "center",
                 "contents": [
                     {
                         "type": "box",
                         "layout": "vertical",
                         "backgroundColor": badge_bg,
                         "cornerRadius": "sm",
-                        "paddingTop": "3px",
-                        "paddingBottom": "3px",
-                        "paddingStart": "8px",
-                        "paddingEnd": "8px",
+                        "paddingTop": "2px",
+                        "paddingBottom": "2px",
+                        "paddingStart": "6px",
+                        "paddingEnd": "6px",
                         "flex": 0,
                         "contents": [
                             {"type": "text", "text": title_txt, "size": "xxs", "weight": "bold", "color": badge_color}
                         ]
-                    }
+                    },
+                    {"type": "text", "text": "CẦN/NGÀY", "size": "xxs", "weight": "bold", "color": "#94A3B8", "flex": 1, "align": "end"}
                 ]
             },
-            {
-                "type": "box",
-                "layout": "horizontal",
-                "margin": "xs",
-                "paddingBottom": "4px",
-                "spacing": "xs",
-                "contents": [
-                    {"type": "text", "text": "NGÀNH HÀNG", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 5},
-                    {"type": "text", "text": "TIẾN ĐỘ DK", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 3, "align": "center"},
-                    {"type": "text", "text": "CẦN/NGÀY", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 3, "align": "end"}
-                ]
-            },
-            {"type": "separator", "color": "#E2E8F0"}
+            {"type": "separator", "color": "#E2E8F0", "margin": "xs"}
         ]
         for idx_t, t in enumerate(items):
             row_bg = "#F8FAFC" if idx_t % 2 == 1 else "#FFFFFF"
+            pct_i = int(round(t["ht_dk"] * 100.0))
             sec.append({
                 "type": "box",
                 "layout": "horizontal",
                 "backgroundColor": row_bg,
-                "paddingTop": "6px",
-                "paddingBottom": "6px",
-                "paddingStart": "4px",
-                "paddingEnd": "4px",
+                "paddingTop": "5px",
+                "paddingBottom": "5px",
+                "paddingStart": "3px",
+                "paddingEnd": "3px",
                 "alignItems": "center",
-                "spacing": "xs",
+                "spacing": "sm",
                 "contents": [
-                    {"type": "text", "text": t["name"], "size": "xs", "weight": "bold", "color": "#0F172A", "flex": 5, "wrap": True},
-                    _mini_progress_box(t["ht_dk"] * 100.0, bar_color),
-                    {"type": "text", "text": _fmt_int_need(t["mt_ngay"], t["unit"]), "size": "xs", "weight": "bold", "color": "#0F172A", "flex": 3, "align": "end"}
+                    {"type": "text", "text": _compact_cat_name(t["name"]), "size": "xs", "weight": "bold", "color": "#0F172A", "flex": 5, "wrap": False},
+                    _inline_progress_bar(pct_i, bar_color, f"{pct_i}%", flex_val=3),
+                    {"type": "text", "text": _fmt_int_need(t["mt_ngay"], t["unit"]), "size": "xs", "weight": "bold", "color": "#0F172A", "flex": 2, "align": "end", "wrap": False}
                 ]
             })
         return sec
@@ -5017,28 +5019,28 @@ def build_dayso_flex():
         b1_body.extend(_build_cat_table(
             "⚠️ ĐANG YẾU (<75% DK)", "#FEE2E2", "#B91C1C",
             snap["lagging_td"][:5], "#DC2626",
-            top_margin="md" if b1_body else "none"
+            top_margin="sm" if b1_body else "none"
         ))
 
     if not b1_body:
         b1_body.append({
             "type": "text",
-            "text": "🎉 Toàn bộ các ngành hàng thi đua đều đang giữ nhịp trên 100% dự kiến!",
+            "text": "🎉 Các ngành thi đua đều đang giữ nhịp trên 100% DK!",
             "size": "xs", "color": "#15803D", "wrap": True, "align": "center", "margin": "md"
         })
 
-    b1_body.append({"type": "separator", "color": "#E2E8F0", "margin": "md"})
+    b1_body.append({"type": "separator", "color": "#E2E8F0", "margin": "sm"})
     b1_body.append({
         "type": "text",
-        "text": f"👉 Vuốt sang phải xem Nhân sự {snap.get('shift_label', '')} cần đẩy số",
-        "size": "xxs", "color": "#64748B", "align": "center", "margin": "sm"
+        "text": f"👉 Vuốt phải xem Nhân sự {snap.get('shift_label', '')}",
+        "size": "xxs", "color": "#64748B", "align": "center", "margin": "xs"
     })
 
     hdr_bar_contents = [
-        {"type": "box", "layout": "vertical", "width": f"{max(4, ht_pct_all)}%", "height": "5px", "backgroundColor": "#FDE047", "cornerRadius": "3px", "contents": [{"type": "filler"}]}
+        {"type": "box", "layout": "vertical", "width": f"{max(4, ht_pct_all)}%", "height": "4px", "backgroundColor": "#FDE047", "cornerRadius": "2px", "contents": [{"type": "filler"}]}
     ] if ht_pct_all > 0 else [{"type": "filler"}]
 
-    missing_txt = f"Thiếu {int(round(snap['missing_today']))} Tr" if snap["missing_today"] > 0 else "Đã đạt MT!"
+    missing_txt = f"Thiếu {int(round(snap['missing_today']))} Tr" if snap["missing_today"] > 0 else "Đạt MT!"
     bubble_cats = {
         "type": "bubble",
         "size": "mega",
@@ -5046,7 +5048,10 @@ def build_dayso_flex():
             "type": "box",
             "layout": "vertical",
             "backgroundColor": "#DC2626",
-            "paddingAll": "md",
+            "paddingTop": "10px",
+            "paddingBottom": "10px",
+            "paddingStart": "14px",
+            "paddingEnd": "14px",
             "contents": [
                 {
                     "type": "box",
@@ -5070,19 +5075,19 @@ def build_dayso_flex():
                     "type": "box",
                     "layout": "horizontal",
                     "width": "100%",
-                    "height": "5px",
+                    "height": "4px",
                     "backgroundColor": "#991B1B",
-                    "cornerRadius": "3px",
-                    "margin": "sm",
+                    "cornerRadius": "2px",
+                    "margin": "xs",
                     "contents": hdr_bar_contents
                 }
             ]
         },
-        "body": {"type": "box", "layout": "vertical", "paddingAll": "md", "contents": b1_body}
+        "body": {"type": "box", "layout": "vertical", "paddingAll": "sm", "paddingStart": "12px", "paddingEnd": "12px", "contents": b1_body}
     }
 
     # --------------------------------------------------------------------------
-    # THẺ 2: NHÂN SỰ ĐANG TRONG CA CẦN ĐẨY SỐ
+    # THẺ 2: NHÂN SỰ ĐANG TRONG CA (1 dòng / người)
     # --------------------------------------------------------------------------
     weak_list = snap.get("on_shift_weak", [])
     b2_body = []
@@ -5094,54 +5099,43 @@ def build_dayso_flex():
                 "paddingBottom": "4px",
                 "spacing": "xs",
                 "contents": [
-                    {"type": "text", "text": "NHÂN VIÊN", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 4},
-                    {"type": "text", "text": "ĐẠT / %MT", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 3, "align": "center"},
-                    {"type": "text", "text": "CẦN THÊM", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 3, "align": "end"}
+                    {"type": "text", "text": "NHÂN VIÊN", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 5},
+                    {"type": "text", "text": "ĐẠT/MT", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 3, "align": "center"},
+                    {"type": "text", "text": "THIẾU", "size": "xxs", "weight": "bold", "color": "#64748B", "flex": 2, "align": "end"}
                 ]
             },
             {"type": "separator", "color": "#E2E8F0"}
         ])
-        for idx_s, s in enumerate(weak_list[:10]):
+        for idx_s, s in enumerate(weak_list[:12]):
             is_zero = s["dt"] <= 0
             dot = "🔴" if is_zero else "🟡"
             bar_col = "#DC2626" if is_zero else "#D97706"
             row_bg = "#F8FAFC" if idx_s % 2 == 1 else "#FFFFFF"
 
-            # Tách Tên in đậm + Mã nhỏ màu xám bên dưới (vd: Dương / 62210)
-            parts_nm = str(s["name"]).split("-", 1)
-            short_nm = parts_nm[0].strip()
-            code_nm = parts_nm[1].strip() if len(parts_nm) > 1 else str(s.get("ma_nv") or "")
-
-            name_stack = [
-                {"type": "text", "text": f"{dot} {short_nm}", "size": "xs", "weight": "bold", "color": "#0F172A", "wrap": True}
-            ]
-            if code_nm:
-                name_stack.append({"type": "text", "text": f"   {code_nm}", "size": "xxs", "color": "#64748B"})
-
-            sub_dt = f"{int(round(s['dt']))}/{int(round(s['target']))} Tr"
+            dt_mt_txt = f"{int(round(s['dt']))}/{int(round(s['target']))}"
             miss_int = max(1, int(round(s["missing"]))) if s["missing"] > 0 else 0
-            miss_lbl = f"+{miss_int} Tr" if miss_int > 0 else "Đạt"
+            miss_lbl = f"+{miss_int}Tr" if miss_int > 0 else "Đạt"
 
             b2_body.append({
                 "type": "box",
                 "layout": "horizontal",
                 "backgroundColor": row_bg,
-                "paddingTop": "7px",
-                "paddingBottom": "7px",
-                "paddingStart": "4px",
-                "paddingEnd": "4px",
+                "paddingTop": "5px",
+                "paddingBottom": "5px",
+                "paddingStart": "3px",
+                "paddingEnd": "3px",
                 "alignItems": "center",
                 "spacing": "xs",
                 "contents": [
-                    {"type": "box", "layout": "vertical", "flex": 4, "spacing": "none", "contents": name_stack},
-                    _mini_progress_box(s["ht"] * 100.0, bar_col, sub_label=sub_dt),
-                    {"type": "text", "text": miss_lbl, "size": "xs", "weight": "bold", "color": bar_col, "flex": 3, "align": "end"}
+                    {"type": "text", "text": f"{dot} {s['name']}", "size": "xs", "weight": "bold", "color": "#0F172A", "flex": 5, "wrap": False},
+                    _inline_progress_bar(s["ht"] * 100.0, bar_col, dt_mt_txt, flex_val=3),
+                    {"type": "text", "text": miss_lbl, "size": "xs", "weight": "bold", "color": bar_col, "flex": 2, "align": "end", "wrap": False}
                 ]
             })
-        if len(weak_list) > 10:
-            b2_body.append({"type": "text", "text": f"...và {len(weak_list)-10} nhân sự khác trong ca.", "size": "xxs", "color": "#64748B", "align": "center", "margin": "xs"})
+        if len(weak_list) > 12:
+            b2_body.append({"type": "text", "text": f"...và {len(weak_list)-12} nhân sự khác trong ca.", "size": "xxs", "color": "#64748B", "align": "center", "margin": "xs"})
         b2_body.append({"type": "separator", "color": "#E2E8F0", "margin": "sm"})
-        b2_body.append({"type": "text", "text": "🔴 Chưa có số / âm   •   🟡 Dưới 75% MT ngày", "size": "xxs", "color": "#64748B", "align": "center", "margin": "xs"})
+        b2_body.append({"type": "text", "text": "🔴 Chưa có số / âm   •   🟡 Dưới 75% MT (Đơn vị: Tr)", "size": "xxs", "color": "#64748B", "align": "center", "margin": "xs"})
     else:
         b2_body.append({
             "type": "box",
@@ -5150,10 +5144,10 @@ def build_dayso_flex():
             "borderColor": "#86EFAC",
             "borderWidth": "1px",
             "cornerRadius": "md",
-            "paddingAll": "lg",
+            "paddingAll": "md",
             "contents": [
                 {"type": "text", "text": f"🏆 TOÀN BỘ {shift_lbl} ĐẠT NHỊP TỐT!", "size": "xs", "weight": "bold", "color": "#15803D", "align": "center", "wrap": True},
-                {"type": "text", "text": "Không có nhân sự đang trực ca nào bị 0đ hay dưới 75% mục tiêu.", "size": "xxs", "color": "#166534", "align": "center", "wrap": True, "margin": "xs"}
+                {"type": "text", "text": "Không có nhân sự đang trực ca nào bị 0đ hay dưới 75% MT.", "size": "xxs", "color": "#166534", "align": "center", "wrap": True, "margin": "xs"}
             ]
         })
 
@@ -5166,7 +5160,10 @@ def build_dayso_flex():
             "type": "box",
             "layout": "vertical",
             "backgroundColor": "#0369A1",
-            "paddingAll": "md",
+            "paddingTop": "10px",
+            "paddingBottom": "10px",
+            "paddingStart": "14px",
+            "paddingEnd": "14px",
             "contents": [
                 {
                     "type": "box",
@@ -5180,7 +5177,7 @@ def build_dayso_flex():
                 {"type": "text", "text": sub_nv, "size": "xxs", "color": "#BAE6FD", "margin": "xs"}
             ]
         },
-        "body": {"type": "box", "layout": "vertical", "paddingAll": "md", "contents": b2_body}
+        "body": {"type": "box", "layout": "vertical", "paddingAll": "sm", "paddingStart": "12px", "paddingEnd": "12px", "contents": b2_body}
     }
 
     return {
