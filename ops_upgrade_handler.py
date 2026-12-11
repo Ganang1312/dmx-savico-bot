@@ -322,9 +322,10 @@ def _person_in_shift(person_str, has_sched, codes, names):
     if not has_sched:
         return True
     s = str(person_str or "").strip()
-    for c in re.findall(r"(\d{4,8})", s):
-        if c in codes:
-            return True
+    person_codes = re.findall(r"(\d{4,8})", s)
+    # Nếu cả người này và lịch ca đều có mã NV -> BẮT BUỘC khớp đúng mã (tránh trùng tên Dương-62210 vs Dương-61169)
+    if person_codes and codes:
+        return any(c in codes for c in person_codes)
     try:
         from meal_handler import normalize_person_key
         first = re.split(r"[-–_\s]", s)[0].strip()
